@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.gearno.de/kit/pg"
 	"go.probo.inc/probo/internal/test"
+	"go.probo.inc/probo/pkg/connectorprotocol"
 	"go.probo.inc/probo/pkg/coredata"
 	"go.probo.inc/probo/pkg/crypto/cipher"
 	"go.probo.inc/probo/pkg/gid"
@@ -80,15 +81,48 @@ func TestAsanaHookSecret_HandshakeAndSettingsShareField(t *testing.T) {
 
 	svc := &Service{pg: db, encryptionKey: ring}
 	id := gid.New(gid.NewTenantID(), coredata.ConnectorEntityType)
+	scope := coredata.NewScopeFromObjectID(id)
+	now := time.Now()
+	org := coredata.Organization{
+		ID:        gid.New(id.TenantID(), coredata.OrganizationEntityType),
+		TenantID:  id.TenantID(),
+		Name:      "Asana webhook test",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	connector := coredata.Connector{
+		ID:             id,
+		OrganizationID: org.ID,
+		Provider:       coredata.ConnectorProviderAsana,
+		Protocol:       coredata.ConnectorProtocolOAuth2,
+		Name:           "Asana",
+		Connection:     &connectorprotocol.OAuth2Connection{AccessToken: "test-token"},
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
 	handshake := coredata.AsanaWebhookHandshake{
-		Nonce:            id.String(),
+		Nonce:            "nonce-" + id.String(),
 		ConnectorID:      id,
 		SecretCiphertext: []byte{},
-		CreatedAt:        time.Now(),
+		CreatedAt:        now,
 	}
-	require.NoError(t, db.WithConn(ctx, handshake.Insert))
+
+	require.NoError(t, db.WithTx(ctx, func(ctx context.Context, tx pg.Tx) error {
+		if err := org.Insert(ctx, tx); err != nil {
+			return err
+		}
+
+		if err := connector.Insert(ctx, tx, scope, ring); err != nil {
+			return err
+		}
+
+		return handshake.Insert(ctx, tx)
+	}))
 	t.Cleanup(func() {
 		assert.NoError(t, db.WithConn(context.Background(), handshake.Delete))
+		assert.NoError(t, db.WithTx(context.Background(), func(ctx context.Context, tx pg.Tx) error {
+			return org.Delete(ctx, tx, org.ID)
+		}))
 	})
 
 	require.NoError(t, svc.StoreAsanaHookSecret(ctx, id, handshake.Nonce, "secret"))
@@ -96,12 +130,36 @@ func TestAsanaHookSecret_HandshakeAndSettingsShareField(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "secret", got)
 
-	require.NoError(t, db.WithTx(ctx, handshake.Consume))
+	require.NoError(t, db.WithTx(ctx, func(ctx context.Context, tx pg.Tx) error {
+		if err := handshake.Consume(ctx, tx); err != nil {
+			return err
+		}
+
+		return svc.saveAsanaConnectorSettings(ctx, tx, scope, id, func(settings *coredata.AsanaConnectorSettings) error {
+			settings.Webhooks = map[string]coredata.AsanaWebhookRegistration{
+				"project": {
+					GID:    "webhook",
+					Nonce:  handshake.Nonce,
+					Secret: base64.StdEncoding.EncodeToString(handshake.SecretCiphertext),
+				},
+			}
+
+			return nil
+		})
+	}))
+
 	plain, err := ring.Decrypt(ctx, "asana.webhook.secret", handshake.SecretCiphertext)
 	require.NoError(t, err)
 	assert.Equal(t, "secret", string(plain))
 
-	got, err = svc.openAsanaSecret(ctx, base64.StdEncoding.EncodeToString(handshake.SecretCiphertext))
+	var missing coredata.AsanaWebhookHandshake
+
+	err = db.WithConn(ctx, func(ctx context.Context, conn pg.Querier) error {
+		return missing.LoadByNonce(ctx, conn, handshake.Nonce)
+	})
+	require.ErrorIs(t, err, coredata.ErrResourceNotFound)
+
+	got, err = svc.AsanaHookSecret(ctx, id, handshake.Nonce)
 	require.NoError(t, err)
 	assert.Equal(t, "secret", got)
 }
