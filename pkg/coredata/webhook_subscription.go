@@ -37,6 +37,10 @@ import (
 )
 
 type (
+	WebhookSigningSecret struct {
+		SigningSecret []byte `cbor:"signing_secret"`
+	}
+
 	WebhookSubscription struct {
 		ID                     gid.GID           `db:"id"`
 		OrganizationID         gid.GID           `db:"organization_id"`
@@ -50,7 +54,14 @@ type (
 	WebhookSubscriptions []*WebhookSubscription
 )
 
-func (w *WebhookSubscription) GenerateSigningSecret(ctx context.Context, encryptionKey cipher.Backend) (string, error) {
+func (s *WebhookSigningSecret) secretBytes() *[]byte { return &s.SigningSecret }
+
+func (w *WebhookSubscription) GenerateSigningSecret(ctx context.Context, scope Scoper, encryptionKey cipher.Backend) (string, error) {
+	tenantID, err := EncryptionTenant(scope, w.ID, w.OrganizationID)
+	if err != nil {
+		return "", err
+	}
+
 	hexSecret, err := rand.HexString(32)
 	if err != nil {
 		return "", fmt.Errorf("cannot generate signing secret: %w", err)
@@ -58,7 +69,7 @@ func (w *WebhookSubscription) GenerateSigningSecret(ctx context.Context, encrypt
 
 	signingSecret := "whsec_" + hexSecret
 
-	encrypted, err := encryptionKey.Encrypt(ctx, cipher.FieldWebhookSigningSecret, []byte(signingSecret))
+	encrypted, err := EncryptSecret(ctx, encryptionKey, tenantID, &WebhookSigningSecret{SigningSecret: []byte(signingSecret)})
 	if err != nil {
 		return "", fmt.Errorf("cannot encrypt signing secret: %w", err)
 	}
@@ -68,15 +79,21 @@ func (w *WebhookSubscription) GenerateSigningSecret(ctx context.Context, encrypt
 	return signingSecret, nil
 }
 
-func (w *WebhookSubscription) DecryptSigningSecret(ctx context.Context, encryptionKey cipher.Backend) (string, error) {
+func (w *WebhookSubscription) DecryptSigningSecret(ctx context.Context, scope Scoper, encryptionKey cipher.Backend) (string, error) {
+	tenantID, err := EncryptionTenant(scope, w.ID, w.OrganizationID)
+	if err != nil {
+		return "", err
+	}
+
 	if len(w.EncryptedSigningSecret) == 0 {
 		return "", fmt.Errorf("no encrypted signing secret")
 	}
 
-	plaintext, err := encryptionKey.Decrypt(ctx, cipher.FieldWebhookSigningSecret, w.EncryptedSigningSecret)
+	plaintext, err := DecryptSecret(ctx, encryptionKey, tenantID, w.EncryptedSigningSecret, &WebhookSigningSecret{})
 	if err != nil {
 		return "", fmt.Errorf("cannot decrypt signing secret: %w", err)
 	}
+	defer clear(plaintext)
 
 	return string(plaintext), nil
 }
@@ -136,6 +153,35 @@ func (w *WebhookSubscription) LoadByID(
 	scope Scoper,
 	webhookSubscriptionID gid.GID,
 ) error {
+	return w.loadByID(ctx, conn, scope, webhookSubscriptionID, nil)
+}
+
+// LoadForEvent also verifies the owner of the globally claimed event. Its GID
+// alone cannot establish which tenant's signing secret to use.
+func (w *WebhookSubscription) LoadForEvent(
+	ctx context.Context,
+	conn pg.Querier,
+	scope Scoper,
+	event *WebhookEvent,
+) error {
+	if _, err := EncryptionTenant(scope, event.ID, event.WebhookDataID); err != nil {
+		return err
+	}
+
+	return w.loadByID(ctx, conn, scope, event.WebhookSubscriptionID, &event.ID)
+}
+
+func (w *WebhookSubscription) loadByID(
+	ctx context.Context,
+	conn pg.Querier,
+	scope Scoper,
+	webhookSubscriptionID gid.GID,
+	eventID *gid.GID,
+) error {
+	if _, err := EncryptionTenant(scope); err != nil {
+		return err
+	}
+
 	q := `
 SELECT
     id,
@@ -150,12 +196,26 @@ FROM
 WHERE
     %s
     AND id = @webhook_subscription_id
+    AND EXISTS (
+        SELECT 1 FROM organizations o
+        WHERE o.id = webhook_subscriptions.organization_id
+          AND o.tenant_id = webhook_subscriptions.tenant_id
+    )
+    AND (@event_id::text IS NULL OR EXISTS (
+        SELECT 1 FROM webhook_events e
+        WHERE e.id = @event_id
+          AND e.tenant_id = webhook_subscriptions.tenant_id
+          AND e.webhook_subscription_id = webhook_subscriptions.id
+    ))
 LIMIT 1;
 `
 
 	q = fmt.Sprintf(q, scope.SQLFragment())
 
-	args := pgx.StrictNamedArgs{"webhook_subscription_id": webhookSubscriptionID}
+	args := pgx.StrictNamedArgs{
+		"webhook_subscription_id": webhookSubscriptionID,
+		"event_id":                eventID,
+	}
 	maps.Copy(args, scope.SQLArguments())
 
 	rows, err := conn.Query(ctx, q, args)
@@ -170,6 +230,10 @@ LIMIT 1;
 		}
 
 		return fmt.Errorf("cannot collect webhook subscription: %w", err)
+	}
+
+	if _, err := EncryptionTenant(scope, wc.ID, wc.OrganizationID); err != nil {
+		return err
 	}
 
 	*w = wc
@@ -290,6 +354,11 @@ func (w *WebhookSubscription) Insert(
 	conn pg.Tx,
 	scope Scoper,
 ) error {
+	tenantID, err := EncryptionTenant(scope, w.ID, w.OrganizationID)
+	if err != nil {
+		return err
+	}
+
 	q := `
 INSERT INTO
     webhook_subscriptions (
@@ -315,7 +384,7 @@ VALUES (
 `
 
 	args := pgx.StrictNamedArgs{
-		"tenant_id":                scope.GetTenantID(),
+		"tenant_id":                tenantID,
 		"webhook_subscription_id":  w.ID,
 		"organization_id":          w.OrganizationID,
 		"endpoint_url":             w.EndpointURL,
@@ -325,7 +394,7 @@ VALUES (
 		"updated_at":               w.UpdatedAt,
 	}
 
-	_, err := conn.Exec(ctx, q, args)
+	_, err = conn.Exec(ctx, q, args)
 	if err != nil {
 		return fmt.Errorf("cannot insert webhook subscription: %w", err)
 	}

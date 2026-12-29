@@ -28,20 +28,25 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+
+	"go.probo.inc/probo/pkg/gid"
 )
 
 type (
-	// Backend encrypts and decrypts application values. The field ID must be
-	// stable across the write, read and any migration of a given field.
+	// Backend authenticates the expected tenant for named ciphertexts.
+	// The application owns plaintext serialization.
 	Backend interface {
-		Encrypt(ctx context.Context, fieldID FieldID, plaintext []byte) ([]byte, error)
-		Decrypt(ctx context.Context, fieldID FieldID, ciphertext []byte) ([]byte, error)
+		Encrypt(ctx context.Context, tenantID gid.TenantID, plaintext []byte) ([]byte, error)
+		Decrypt(ctx context.Context, tenantID gid.TenantID, ciphertext []byte) ([]byte, error)
 	}
 
 	EncryptionKey [32]byte
 )
+
+var errMissingTenant = errors.New("missing encryption tenant")
 
 var (
 	_ Backend = EncryptionKey{}
@@ -49,19 +54,42 @@ var (
 	_ Backend = (*Keyring)(nil)
 )
 
-func (k EncryptionKey) Encrypt(_ context.Context, _ FieldID, data []byte) ([]byte, error) {
+func (k EncryptionKey) Encrypt(_ context.Context, tenantID gid.TenantID, data []byte) ([]byte, error) {
+	if !tenantID.IsValid() {
+		return nil, errMissingTenant
+	}
+
+	// Only the single-key compatibility writer emits released, unbound AES.
 	return Encrypt(data, k)
 }
 
-func (k EncryptionKey) Decrypt(ctx context.Context, fieldID FieldID, data []byte) ([]byte, error) {
+func (k EncryptionKey) Decrypt(ctx context.Context, tenantID gid.TenantID, data []byte) ([]byte, error) {
+	if !tenantID.IsValid() {
+		return nil, errMissingTenant
+	}
+
 	// Upgraded replicas still configured with PROBOD_ENCRYPTION_KEY write
 	// the old format, but must read named v1 writes during reader rollout.
 	if bytes.HasPrefix(data, []byte(keyringMagic)) {
 		reader := Keyring{keys: map[keyringHeader]Backend{originalLocalHeader: k}}
-		return reader.Decrypt(ctx, fieldID, data)
+		return reader.Decrypt(ctx, tenantID, data)
 	}
 
 	return Decrypt(data, k)
+}
+
+// LegacyFormat reports whether a successful operation uses the released
+// untagged AES format. Pass nil to ask about a new write. Never use the
+// plaintext to guess its format or retry a failed decrypt as legacy.
+func LegacyFormat(backend Backend, ciphertext []byte) bool {
+	switch backend.(type) {
+	case EncryptionKey, *EncryptionKey:
+		return !bytes.HasPrefix(ciphertext, []byte(keyringMagic))
+	case *Keyring:
+		return ciphertext != nil && !bytes.HasPrefix(ciphertext, []byte(keyringMagic))
+	default:
+		return false
+	}
 }
 
 func (k EncryptionKey) Bytes() []byte {

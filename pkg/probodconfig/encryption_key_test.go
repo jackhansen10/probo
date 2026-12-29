@@ -35,8 +35,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.probo.inc/probo/pkg/crypto/cipher"
+	"go.probo.inc/probo/pkg/gid"
 	"go.probo.inc/probo/pkg/probodconfig"
 )
+
+var testTenant = gid.TenantID{1}
 
 const (
 	testARN      = "arn:aws:kms:eu-west-1:123456789012:key/12345678-1234-1234-1234-123456789012"
@@ -68,25 +71,25 @@ func TestLoadEncryption_NamedLocalKeys(t *testing.T) {
 	plaintext := []byte("message")
 	original, err := cipher.Encrypt(plaintext, cipher.EncryptionKey{})
 	require.NoError(t, err)
-	got, err := backend.Decrypt(t.Context(), "field", original)
+	got, err := backend.Decrypt(t.Context(), testTenant, original)
 	require.NoError(t, err)
 	assert.Equal(t, plaintext, got)
 
-	tagged, err := backend.Encrypt(t.Context(), "field", plaintext)
+	tagged, err := backend.Encrypt(t.Context(), testTenant, plaintext)
 	require.NoError(t, err)
 	delete(cfg.Encryption.Keys, "v1")
 	backend, err = cfg.LoadEncryption(t.Context())
 	require.NoError(t, err)
-	got, err = backend.Decrypt(t.Context(), "field", tagged)
+	got, err = backend.Decrypt(t.Context(), testTenant, tagged)
 	require.NoError(t, err)
 	assert.Equal(t, plaintext, got)
-	_, err = backend.Decrypt(t.Context(), "field", original)
+	_, err = backend.Decrypt(t.Context(), testTenant, original)
 	require.Error(t, err)
 
 	cfg.Encryption.Keys["original"] = probodconfig.KeyConfig{Backend: "local", Key: testKey}
 	backend, err = cfg.LoadEncryption(t.Context())
 	require.NoError(t, err)
-	_, err = backend.Decrypt(t.Context(), "field", original)
+	_, err = backend.Decrypt(t.Context(), testTenant, original)
 	require.Error(t, err)
 }
 
@@ -235,7 +238,7 @@ func TestLoadEncryption_StartupProbe(t *testing.T) {
 						}
 
 						assert.Equal(t, "probod-data", req.EncryptionContext["purpose"])
-						assert.Equal(t, "kms.startup_probe", req.EncryptionContext["field"])
+						assert.Equal(t, "startup", req.EncryptionContext["probe"])
 						assert.Equal(t, "0", req.EncryptionContext["chunk"])
 						assert.Len(t, req.EncryptionContext["header"], 58)
 						assert.Len(t, req.EncryptionContext, 4)
@@ -320,7 +323,7 @@ func TestLoadEncryption_LegacyWrites(t *testing.T) {
 	backend, err := cfg.LoadEncryption(t.Context())
 	require.NoError(t, err)
 	assert.Equal(t, cipher.EncryptionKey{}, backend)
-	sealed, err := backend.Encrypt(t.Context(), "field", []byte("legacy"))
+	sealed, err := backend.Encrypt(t.Context(), testTenant, []byte("legacy"))
 	require.NoError(t, err)
 	got, err := cipher.Decrypt(sealed, cipher.EncryptionKey{})
 	require.NoError(t, err)

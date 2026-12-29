@@ -21,7 +21,6 @@
 package probodconfig
 
 import (
-	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -196,20 +195,8 @@ func newKMSBackend(ctx context.Context, keyARN string) (*cipher.KMS, error) {
 	}
 
 	remote := cipher.NewKMS(kmsClient, keyARN)
-	probe := []byte("probod startup")
-
-	ciphertext, err := remote.Encrypt(ctx, cipher.FieldKMSStartupProbe, probe)
-	if err != nil {
-		return nil, fmt.Errorf("cannot verify KMS encryption access: %w", err)
-	}
-
-	got, err := remote.Decrypt(ctx, cipher.FieldKMSStartupProbe, ciphertext)
-	if err != nil {
-		return nil, fmt.Errorf("cannot verify KMS decryption access: %w", err)
-	}
-
-	if !bytes.Equal(got, probe) {
-		return nil, errors.New("unexpected KMS startup probe response")
+	if err := remote.Probe(ctx); err != nil {
+		return nil, err
 	}
 
 	return remote, nil

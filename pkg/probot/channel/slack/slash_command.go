@@ -112,6 +112,7 @@ func (s *Service) HandleSlashCommand(
 	if s.bindPrompts != nil && cmd.ResponseURL != "" {
 		if err := s.bindPrompts.RememberResponseURL(
 			ctx,
+			organizationID,
 			cmd.TeamID,
 			cmd.UserID,
 			cmd.ResponseURL,

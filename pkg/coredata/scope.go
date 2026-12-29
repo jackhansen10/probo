@@ -79,6 +79,28 @@ func NewScopeFromObjectID(objectID gid.GID) *Scope {
 	return NewScope(objectID.TenantID(), gid.Nil)
 }
 
+// EncryptionTenant requires an independent tenant scope and checks that the
+// identifiers owning a secret agree with it. NoScope cannot supply a tenant.
+func EncryptionTenant(scope Scoper, owners ...gid.GID) (gid.TenantID, error) {
+	scoped, ok := scope.(*Scope)
+	if !ok || scoped == nil {
+		return gid.NilTenant, fmt.Errorf("missing encryption scope")
+	}
+
+	tenant := scoped.GetTenantID()
+	if !tenant.IsValid() {
+		return gid.NilTenant, fmt.Errorf("missing encryption tenant")
+	}
+
+	for _, owner := range owners {
+		if owner.TenantID() != tenant {
+			return gid.NilTenant, fmt.Errorf("encryption tenant mismatch")
+		}
+	}
+
+	return tenant, nil
+}
+
 func (s *Scope) SQLArguments() pgx.StrictNamedArgs {
 	return pgx.StrictNamedArgs{
 		"tenant_id": s.tenantID,

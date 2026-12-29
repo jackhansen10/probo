@@ -70,7 +70,7 @@ func (h *renewHandler) Claim(ctx context.Context) (coredata.Certificate, error) 
 			}
 
 			certificate.Status = coredata.CertificateStatusRenewing
-			if err := certificate.Update(ctx, tx, coredata.NewNoScope()); err != nil {
+			if err := certificate.Update(ctx, tx, coredata.NewScopeFromObjectID(certificate.ID)); err != nil {
 				return fmt.Errorf("cannot update certificate status: %w", err)
 			}
 
@@ -97,8 +97,10 @@ func (h *renewHandler) Process(ctx context.Context, certificate coredata.Certifi
 	return h.pg.WithTx(
 		ctx,
 		func(ctx context.Context, tx pg.Tx) error {
+			scope := coredata.NewScopeFromObjectID(certificate.ID)
+
 			fullCertificate := &coredata.Certificate{}
-			if err := fullCertificate.LoadByIDForUpdateSkipLocked(ctx, tx, coredata.NewNoScope(), certificate.ID); err != nil {
+			if err := fullCertificate.LoadByIDForUpdateSkipLocked(ctx, tx, scope, certificate.ID); err != nil {
 				// Another provision/renewal cycle may already hold the row
 				// (SKIP LOCKED) or the certificate may have been deleted.
 				if errors.Is(err, coredata.ErrResourceNotFound) {
@@ -118,7 +120,7 @@ func (h *renewHandler) Process(ctx context.Context, certificate coredata.Certifi
 			fullCertificate.HTTPOrderURL = nil
 			fullCertificate.ProvisioningError = nil
 
-			if err := fullCertificate.Update(ctx, tx, coredata.NewNoScope()); err != nil {
+			if err := fullCertificate.Update(ctx, tx, scope); err != nil {
 				return fmt.Errorf("cannot prepare certificate for renewal: %w", err)
 			}
 

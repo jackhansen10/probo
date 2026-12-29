@@ -6,7 +6,7 @@ writes, then drain every old writer. Only then insert a request for the
 new key. Deleting the request stops the scan; it does not undo writes.
 
 - [Configure keys](#configure-encryption) and [AWS access](#aws-permissions-and-availability)
-- [Roll out a new writer](#roll-from-local-to-kms)
+- [Check Slack ownership](#slack-upgrade-preflight) and [roll out a new writer](#roll-from-local-to-kms)
 - [Start, inspect or stop a scan](#control-backfill-in-postgresql)
 - [Interpret the cursor and retries](#worker-behavior)
 - [Retire a reader](#before-retiring-a-reader) or [reverse the migration](#rollback-and-rotation)
@@ -19,9 +19,10 @@ request **before starting any replicas**: a matching writer would resume it.
 
 `probod` applies pending schema migrations at startup. The
 [key migration schema](../coredata/migrations/20261229T164523Z.sql) creates
-the empty migration request table and deletes cached plaintext TLS keys,
-not encrypted certificates. The migration role must be able to create
-the request table and clear the cache.
+the empty migration request table, adds nullable callback ownership columns,
+a validation function and indexes for unresolved Slack records, and deletes
+cached plaintext TLS keys, not encrypted certificates. The migration role
+needs corresponding table, function, index and cache permissions.
 The worker needs `SELECT` and `UPDATE`
 on `encryption_migration` and the [encrypted sources](#worker-behavior), plus
 `SELECT` and `DELETE` on `cached_certificates`. Operators need `SELECT`,
@@ -32,6 +33,58 @@ Keep the cookie secret private and identical across replicas and restarts.
 Mounted configurations that relied on the old built-in default must now
 set it explicitly. If missing, generate it once with `openssl rand -base64 32`
 and store it securely. Do not use the development examples in production.
+
+### Slack upgrade preflight
+
+**Do not run old and new Slack handlers or workers together.** Old code
+can write unowned commands, overwrite a callback without updating its
+owner or consume it without checking ownership. Pause new Slack requests
+and installation changes. Let the old version finish pending commands and
+account links, then stop all old handlers, background workers and retention
+jobs before starting the new version. If these cannot be isolated, use a
+maintenance window with all old replicas stopped. Keep the original AES
+key and do not request a migration during this cutover.
+
+Before the schema upgrade, **every** existing callback lacks an owner.
+Run on the primary after draining:
+
+```sql
+SELECT count(*) AS unowned_callbacks FROM slackbot_bind_callbacks;
+SELECT count(*) AS unowned_commands FROM slackbot_interactive_commands
+WHERE tenant_id IS NULL OR organization_id IS NULL;
+```
+
+After the upgrade, use these checks instead. They also catch inconsistent
+owner IDs. Repeat them before backfill and before retiring the old key:
+
+```sql
+SELECT count(*) AS unowned_callbacks FROM slackbot_bind_callbacks
+WHERE NOT slackbot_encryption_owner_valid(tenant_id, organization_id);
+SELECT count(*) AS unowned_commands FROM slackbot_interactive_commands
+WHERE NOT slackbot_encryption_owner_valid(tenant_id, organization_id, id);
+```
+
+If either count is nonzero, **keep the original local reader**. The upgrade
+preserves those rows. They cannot be dispatched, consumed or overwritten
+by a new prompt for the same team/user. Even an expired callback can remain
+stored. Do not infer historical ownership from a current installation: a
+workspace can be reinstalled elsewhere. Reconcile only with authoritative
+historical evidence of both tenant and organization. If that is unavailable,
+leave the data and reader in place; there is no automatic cleanup or reassignment.
+The worker checks for unresolved rows before processing a page and again at
+write time. They block backfill and pass completion. A named configuration
+without a local `v1` reader also refuses to start while they exist. This
+check cannot verify that `v1` still contains the correct key.
+
+Resume Slack only on upgraded binaries. New commands use the active
+installation for the verified payload's workspace, not the actor's home
+team. Account-link `response_url` values stay encrypted. Both paths persist
+tenant and organization and recheck the active installation before use.
+Older commands with a global queue ID are eligible only if both owner
+columns were previously recorded and agree with the organization GID.
+An existing callback for a different owner also blocks a new prompt for
+that team/user, even after expiry. Check for stale callbacks if a workspace
+was reassigned without uninstalling it first.
 
 ## Configure encryption
 
@@ -68,15 +121,19 @@ variable, even if empty. With a mounted config, unset all key variables.
 For Helm use the [chart values and Secret format](../../contrib/helm/charts/probo/README.md#encryption-backends).
 
 Use stable, non-secret key IDs (1–64 ASCII letters, digits, `.`, `_`, `-`).
-The ID and field are authenticated with the value; never rename an ID or
-change its material in place. Unknown keys and authentication failures are
-errors, not a signal to try another key.
+Never rename an ID or change its material in place. Named values authenticate
+the keyring header and expected tenant, supplied by the application rather
+than read from the ciphertext. Each model [serializes its own record](../coredata/secret.go)
+inside the encrypted payload. For example, an access token cannot be
+read as a refresh token even within one tenant. This does not distinguish
+two rows of the same type in the same tenant. Unknown keys, missing owners
+and authentication failures are errors, not a signal to try another key.
 
-The [field IDs](../crypto/cipher/field.go) identify logical uses, not SQL
-columns. Renaming a column must not change its field ID. Named values
-written by earlier, unreleased builds using column names as IDs cannot be
-read with the new IDs. The worker cannot repair them, even if their headers
-already match the writer. Released, untagged AES values are unaffected.
+Untagged AES has no authenticated tenant or type. The application checks
+ownership before reading it, but backfill cannot detect a historical swap.
+Use a named writer and migrate existing data to get cryptographic binding.
+Named header version 2 is incompatible with earlier, unreleased version 1
+values. This is independent of the key ID `v1` used for released local AES.
 
 For a **new, empty installation**, configure only the desired writer and leave
 `encryption_migration` empty. For a new local key use `openssl rand -base64 32`.
@@ -116,24 +173,25 @@ needed. Bootstrap references to other secrets need separate read grants on
 those resources. Allow HTTPS to the regional KMS endpoint and access to the
 workload's credential provider. Trust only administrator-controlled AWS
 endpoint overrides: the KMS endpoint receives plaintext. Do not enable SDK
-body logging. Encryption context is visible in CloudTrail; it contains
-format and field metadata, never the secret value. The `purpose` condition
-above is common to all fields. If you also restrict `field`, allow the
-hex-encoded keyring header followed by `:` and the field ID for stored
-values, and `kms.startup_probe` alone for the startup check.
+body logging. Encryption context is visible in CloudTrail. For stored values
+it contains the tenant ID (`tenant`), hex-encoded keyring and message headers
+(`keyring`, `header`), chunk index (`chunk`) and the fixed `purpose` above.
+It does not expose the secret type or value. The startup check uses
+`probe=startup` instead of `tenant` and `keyring`; allow that context too
+if adding IAM conditions.
 
 Every configured KMS key, even a reader, must pass a startup `Encrypt`/`Decrypt`
 round trip. This checks access, not stored data. KMS failures never fall back
 to a local key. A KMS outage can prevent startup and interrupt
 features using encrypted data, including TLS certificate loading.
 
-Budget at least one request per encryption or decryption, one per 4,096
-plaintext bytes rounded up, plus retries. A 1 MiB Slack payload takes 256
-KMS calls per operation: migrating it from local to KMS takes 512 calls
-to encrypt and verify, or 768 from another KMS key including the original
-decryption. The versioned format binds each
-chunk to its field, random message ID, total size and chunk index via KMS
-encryption context. A value is limited to 16 MiB, four concurrent requests
+Budget one request per 4,096 bytes rounded up, including the CBOR record
+overhead, plus retries. A 1 MiB value takes 257 KMS calls per
+operation: migrating it from local to KMS takes 514 calls to encrypt and
+verify, or 771 from another KMS key including the original decryption.
+Each chunk authenticates the tenant, keyring header, random message ID,
+total size and chunk index via KMS encryption context.
+A serialized record is limited to 16 MiB, four concurrent requests
 and a 30-second operation deadline, subject to earlier caller deadlines.
 Check latency, quotas, costs and error rates before enabling writes.
 
@@ -143,7 +201,8 @@ This sequence starts with a single local AES key. Keep the request table
 empty throughout the reader and writer rollouts. Never insert a request
 in anticipation of a future deployment.
 
-1. **Upgrade the binaries first.** Keep the original encryption configuration
+1. **Upgrade the binaries first.** Follow the [Slack cutover](#slack-upgrade-preflight).
+   Keep the original encryption configuration
    until all replicas, workers and scheduled jobs have upgraded. Binaries
    predating the keyring cannot read named writes, even with the same key.
    Old replicas can repopulate `cached_certificates` during the rollout.
@@ -262,11 +321,11 @@ access token on `v2` while its refresh token is still on `v1`.
    writer's 78-byte header (`ProboKeyring`, version, algorithm and a
    64-byte zero-padded key ID) followed by a payload. A match skips the
    value **without decrypting it**. Normal decryption authenticates the
-   header and field; the header check alone does not.
+   header, tenant and secret type; the header check alone does not.
 2. Otherwise the worker decrypts with the appropriate reader, encrypts
    with the writer, checks the new header and decrypts the replacement
    to compare plaintext. Each update commits separately and only if the
-   stored ciphertext still equals the original. A concurrent edit or
+   stored ciphertext and owner still match the original. A concurrent edit or
    deletion counts as a conflict and does not block the checkpoint.
 3. A successful page releases its lease and schedules the next claim one
    second later. If a page fails or a replica crashes before checkpointing,
@@ -281,7 +340,9 @@ access token on `v2` while its refresh token is still on `v1`.
 
 ## Before retiring a reader
 
-1. Confirm all writers, including offline jobs, use the target key and old
+1. Repeat the [Slack preflight](#slack-upgrade-preflight) and require both
+   counts to be zero, regardless of any previous `last_pass_at` value.
+   Confirm all writers, including offline jobs, use the target key and old
    operations have drained. Keep both readers available. Collect logs from
    **all** replicas running `encryption-migration` against the same database.
 2. Wait for an `encryption migration batch` log with `pass_complete=true`,

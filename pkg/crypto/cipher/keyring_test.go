@@ -22,7 +22,6 @@ package cipher_test
 
 import (
 	"bytes"
-	"context"
 	"crypto/aes"
 	stdcipher "crypto/cipher"
 	"encoding/hex"
@@ -32,17 +31,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.probo.inc/probo/pkg/crypto/cipher"
+	"go.probo.inc/probo/pkg/gid"
 )
 
-type recordingBackend struct {
-	cipher.Backend
-	fields []cipher.FieldID
-}
-
-func (b *recordingBackend) Decrypt(_ context.Context, fieldID cipher.FieldID, data []byte) ([]byte, error) {
-	b.fields = append(b.fields, fieldID)
-	return data, nil
-}
+var testTenant = gid.TenantID{1}
 
 func TestValidKeyID(t *testing.T) {
 	t.Parallel()
@@ -100,19 +92,19 @@ func TestKeyring_LocalRotation(t *testing.T) {
 	assert.Equal(t, "key-2", after.WriteKey())
 
 	for _, plain := range [][]byte{{}, []byte("secret")} {
-		old, err := before.Encrypt(ctx, "field", plain)
+		old, err := before.Encrypt(ctx, testTenant, plain)
 		require.NoError(t, err)
 		assert.True(t, before.IsCurrent(old))
 		assert.False(t, after.IsCurrent(old))
-		got, err := after.Decrypt(ctx, "field", old)
+		got, err := after.Decrypt(ctx, testTenant, old)
 		require.NoError(t, err)
 		assert.True(t, bytes.Equal(plain, got))
 
-		current, err := after.Encrypt(ctx, "field", got)
+		current, err := after.Encrypt(ctx, testTenant, got)
 		require.NoError(t, err)
 		assert.True(t, after.IsCurrent(current))
 		assert.False(t, before.IsCurrent(current))
-		got, err = before.Decrypt(ctx, "field", current)
+		got, err = before.Decrypt(ctx, testTenant, current)
 		require.NoError(t, err)
 		assert.True(t, bytes.Equal(plain, got))
 	}
@@ -133,16 +125,16 @@ func TestKeyring_FixedWidthHeader(t *testing.T) {
 				assert.Equal(t, id, ring.WriteKey())
 
 				for _, plain := range [][]byte{{}, []byte("secret")} {
-					sealed, err := ring.Encrypt(t.Context(), "field", plain)
+					sealed, err := ring.Encrypt(t.Context(), testTenant, plain)
 					require.NoError(t, err)
 					require.Len(t, sealed, 78+12+len(plain)+16)
 
 					header := make([]byte, 78)
-					copy(header, "ProboKeyring\x01\x01"+id)
+					copy(header, "ProboKeyring\x02\x01"+id)
 					assert.Equal(t, header, sealed[:78])
 					assert.True(t, ring.IsCurrent(sealed))
 
-					got, err := ring.Decrypt(t.Context(), "field", sealed)
+					got, err := ring.Decrypt(t.Context(), testTenant, sealed)
 					require.NoError(t, err)
 					assert.True(t, bytes.Equal(plain, got))
 				}
@@ -151,7 +143,7 @@ func TestKeyring_FixedWidthHeader(t *testing.T) {
 	}
 }
 
-func TestKeyring_AuthenticateLocalHeaderAndField(t *testing.T) {
+func TestKeyring_AuthenticateLocalHeaderAndTenant(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
@@ -160,13 +152,13 @@ func TestKeyring_AuthenticateLocalHeaderAndField(t *testing.T) {
 	ring, err := cipher.NewKeyring(keys, "one")
 	require.NoError(t, err)
 
-	_, err = ring.Encrypt(ctx, "", []byte("secret"))
+	_, err = ring.Encrypt(ctx, gid.NilTenant, []byte("secret"))
 	require.Error(t, err)
-	sealed, err := ring.Encrypt(ctx, cipher.FieldSlackAccessToken, []byte("secret"))
+	sealed, err := ring.Encrypt(ctx, testTenant, []byte("secret"))
 	require.NoError(t, err)
 
 	header := make([]byte, 78)
-	copy(header, "ProboKeyring\x01\x01one")
+	copy(header, "ProboKeyring\x02\x01one")
 	body, ok := bytes.CutPrefix(sealed, header)
 	require.True(t, ok)
 
@@ -179,12 +171,12 @@ func TestKeyring_AuthenticateLocalHeaderAndField(t *testing.T) {
 		nil,
 		body[:gcm.NonceSize()],
 		body[gcm.NonceSize():],
-		append(header, "slack.installation.access_token"...),
+		append(header, testTenant[:]...),
 	)
 	require.NoError(t, err)
 	assert.Equal(t, []byte("secret"), got)
 
-	_, err = ring.Decrypt(ctx, cipher.FieldSlackRefreshToken, sealed)
+	_, err = ring.Decrypt(ctx, gid.NewTenantID(), sealed)
 	require.Error(t, err)
 	_, err = cipher.Decrypt(body, local)
 	require.Error(t, err)
@@ -196,58 +188,10 @@ func TestKeyring_AuthenticateLocalHeaderAndField(t *testing.T) {
 		append(header, legacy...),
 		sealed[:len(sealed)-1],
 	} {
-		got, err := ring.Decrypt(ctx, cipher.FieldSlackAccessToken, invalid)
+		got, err := ring.Decrypt(ctx, testTenant, invalid)
 		require.Error(t, err)
 		assert.Nil(t, got)
 	}
-}
-
-func TestKeyring_RejectInvalidTagsWithoutFallback(t *testing.T) {
-	t.Parallel()
-
-	backend := &recordingBackend{}
-	ring, err := cipher.NewKeyring(map[string]cipher.Backend{"one": backend}, "one")
-	require.NoError(t, err)
-
-	header := make([]byte, 78)
-	copy(header, "ProboKeyring\x01\x02one")
-	valid := append(header, "payload"...)
-	invalid := [][]byte{append([]byte("ProboKeyring:1:one:"), make([]byte, 80)...)}
-
-	for n := len("ProboKeyring"); n <= len(header); n++ {
-		invalid = append(invalid, valid[:n])
-	}
-
-	for _, index := range []int{12, 13, 14, 15, 17, 77} {
-		corrupt := bytes.Clone(valid)
-		corrupt[index] ^= 0xff
-		invalid = append(invalid, corrupt)
-	}
-
-	for _, data := range invalid {
-		assert.False(t, ring.IsCurrent(data))
-		got, err := ring.Decrypt(t.Context(), "field", data)
-		require.Error(t, err)
-		assert.Nil(t, got)
-	}
-
-	assert.Empty(t, backend.fields)
-
-	got, err := ring.Decrypt(t.Context(), "field", valid)
-	require.NoError(t, err)
-	assert.Equal(t, []byte("payload"), got)
-	assert.Equal(t, []cipher.FieldID{cipher.FieldID(hex.EncodeToString(header) + ":field")}, backend.fields)
-}
-
-func TestKeyring_UntaggedDataNeverUsesRemoteKey(t *testing.T) {
-	t.Parallel()
-
-	remote := &recordingBackend{}
-	ring, err := cipher.NewKeyring(map[string]cipher.Backend{"v1": remote}, "v1")
-	require.NoError(t, err)
-	_, err = ring.Decrypt(t.Context(), "field", []byte("untagged"))
-	require.Error(t, err)
-	assert.Empty(t, remote.fields)
 }
 
 func TestKeyring_LegacyLocalCompatibility(t *testing.T) {
@@ -256,7 +200,7 @@ func TestKeyring_LegacyLocalCompatibility(t *testing.T) {
 	ctx := t.Context()
 	local := cipher.EncryptionKey{1}
 	plain := []byte("legacy secret")
-	sealed, err := local.Encrypt(ctx, "unused", plain)
+	sealed, err := local.Encrypt(ctx, testTenant, plain)
 	require.NoError(t, err)
 	got, err := cipher.Decrypt(sealed, local)
 	require.NoError(t, err)
@@ -265,7 +209,7 @@ func TestKeyring_LegacyLocalCompatibility(t *testing.T) {
 	keys := map[string]cipher.Backend{"current": local, "v1": cipher.EncryptionKey{2}}
 	ring, err := cipher.NewKeyring(keys, "current")
 	require.NoError(t, err)
-	got, err = ring.Decrypt(ctx, "field", sealed)
+	got, err = ring.Decrypt(ctx, testTenant, sealed)
 	require.Error(t, err)
 	assert.Nil(t, got)
 
@@ -273,9 +217,34 @@ func TestKeyring_LegacyLocalCompatibility(t *testing.T) {
 	ring, err = cipher.NewKeyring(keys, "current")
 	require.NoError(t, err)
 	assert.False(t, ring.IsCurrent(sealed))
-	got, err = ring.Decrypt(ctx, "field", sealed)
+	got, err = ring.Decrypt(ctx, testTenant, sealed)
 	require.NoError(t, err)
 	assert.Equal(t, plain, got)
+
+	for _, reader := range []cipher.Backend{local, ring} {
+		_, err = reader.Decrypt(ctx, gid.NilTenant, sealed)
+		require.Error(t, err)
+	}
+
+	named, err := cipher.NewKeyring(keys, "v1")
+	require.NoError(t, err)
+	current, err := named.Encrypt(ctx, testTenant, plain)
+	require.NoError(t, err)
+	got, err = local.Decrypt(ctx, testTenant, current)
+	require.NoError(t, err)
+	assert.Equal(t, plain, got)
+
+	_, err = local.Decrypt(ctx, gid.NewTenantID(), current)
+	require.Error(t, err)
+
+	// The unreleased previous named format did not authenticate a tenant.
+	current[len("ProboKeyring")] = 1
+	assert.False(t, named.IsCurrent(current))
+
+	for _, reader := range []cipher.Backend{local, named} {
+		_, err = reader.Decrypt(ctx, testTenant, current)
+		require.Error(t, err)
+	}
 }
 
 func TestKeyring_ReleasedAESFormat(t *testing.T) {
@@ -289,7 +258,7 @@ func TestKeyring_ReleasedAESFormat(t *testing.T) {
 	ring, err := cipher.NewKeyring(map[string]cipher.Backend{"v1": key}, "v1")
 	require.NoError(t, err)
 	assert.False(t, ring.IsCurrent(data))
-	got, err := ring.Decrypt(t.Context(), "field", data)
+	got, err := ring.Decrypt(t.Context(), testTenant, data)
 	require.NoError(t, err)
 	assert.Equal(t, make([]byte, 16), got)
 }

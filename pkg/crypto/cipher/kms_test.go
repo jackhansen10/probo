@@ -37,6 +37,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.probo.inc/probo/pkg/gid"
 )
 
 const testARN = "arn:aws:kms:eu-west-1:123456789012:key/12345678-1234-1234-1234-123456789012"
@@ -119,6 +120,8 @@ func newTestKMS(t *testing.T) (*KMS, *kmsStub) {
 	return &KMS{client: client, keyARN: testARN}, stub
 }
 
+var kmsTestTenant = gid.TenantID{1}
+
 func TestKMS_DirectEncryption(t *testing.T) {
 	t.Parallel()
 
@@ -129,10 +132,10 @@ func TestKMS_DirectEncryption(t *testing.T) {
 				t.Parallel()
 				backend, stub := newTestKMS(t)
 				data := bytes.Repeat([]byte("0123456789"), size/10+1)[:size]
-				sealed, err := backend.Encrypt(t.Context(), "test", data)
+				sealed, err := backend.Encrypt(t.Context(), kmsTestTenant, data)
 				require.NoError(t, err)
 				assert.True(t, bytes.HasPrefix(sealed, []byte(kmsV1)))
-				plain, err := backend.Decrypt(t.Context(), "test", sealed)
+				plain, err := backend.Decrypt(t.Context(), kmsTestTenant, sealed)
 				require.NoError(t, err)
 				assert.Equal(t, data, plain)
 				stub.mu.Lock()
@@ -149,15 +152,50 @@ func TestKMS_DirectEncryption(t *testing.T) {
 	}
 }
 
+func TestKeyring_TenantBinding(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"local", "kms"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var backend Backend = EncryptionKey{1}
+			if name == "kms" {
+				backend, _ = newTestKMS(t)
+			}
+
+			ring, err := NewKeyring(map[string]Backend{"v1": backend}, "v1")
+			require.NoError(t, err)
+
+			tenant := gid.NewTenantID()
+			plain := []byte("access token")
+			sealed, err := ring.Encrypt(t.Context(), tenant, plain)
+			require.NoError(t, err)
+			got, err := ring.Decrypt(t.Context(), tenant, sealed)
+			require.NoError(t, err)
+			assert.Equal(t, plain, got)
+
+			for _, wrong := range []gid.TenantID{gid.NewTenantID(), gid.NilTenant} {
+				got, err = ring.Decrypt(t.Context(), wrong, sealed)
+				require.Error(t, err)
+				assert.Nil(t, got)
+			}
+
+			_, err = ring.Encrypt(t.Context(), gid.NilTenant, plain)
+			require.Error(t, err)
+		})
+	}
+}
+
 func TestKMS_RejectTampering(t *testing.T) {
 	t.Parallel()
 	backend, _ := newTestKMS(t)
 	data := bytes.Repeat([]byte("ab"), 4096)
-	sealed, err := backend.Encrypt(t.Context(), "a", data)
+	sealed, err := backend.Encrypt(t.Context(), kmsTestTenant, data)
 	require.NoError(t, err)
-	other, err := backend.Encrypt(t.Context(), "a", data)
+	other, err := backend.Encrypt(t.Context(), kmsTestTenant, data)
 	require.NoError(t, err)
-	_, err = backend.Decrypt(t.Context(), "b", sealed)
+	_, err = backend.Decrypt(t.Context(), gid.NewTenantID(), sealed)
 	require.Error(t, err)
 
 	spliced := bytes.Clone(sealed)
@@ -166,7 +204,7 @@ func TestKMS_RejectTampering(t *testing.T) {
 	copy(duplicated[len(sealed)-8:], sealed[len(sealed)-18:len(sealed)-10])
 
 	for _, invalid := range [][]byte{nil, sealed[:6], sealed[:len(sealed)-10], append(bytes.Clone(sealed), 0), spliced, duplicated} {
-		plain, err := backend.Decrypt(t.Context(), "a", invalid)
+		plain, err := backend.Decrypt(t.Context(), kmsTestTenant, invalid)
 		require.Error(t, err)
 		assert.Nil(t, plain)
 	}
@@ -191,28 +229,28 @@ func TestKeyring_MigrateAndRollBack(t *testing.T) {
 
 	for _, ring := range []*Keyring{stage, cutover} {
 		assert.False(t, ring.IsCurrent(old))
-		got, err := ring.Decrypt(ctx, "test", old)
+		got, err := ring.Decrypt(ctx, kmsTestTenant, old)
 		require.NoError(t, err)
 		assert.Equal(t, plain, got)
 	}
 
-	_, err = kmsOnly.Decrypt(ctx, "test", old)
+	_, err = kmsOnly.Decrypt(ctx, kmsTestTenant, old)
 	require.Error(t, err)
-	current, err := cutover.Encrypt(ctx, "test", plain)
+	current, err := cutover.Encrypt(ctx, kmsTestTenant, plain)
 	require.NoError(t, err)
 	assert.True(t, cutover.IsCurrent(current))
 	assert.False(t, stage.IsCurrent(current))
 
 	for _, backend := range []Backend{stage, cutover, kmsOnly} {
-		got, err := backend.Decrypt(ctx, "test", current)
+		got, err := backend.Decrypt(ctx, kmsTestTenant, current)
 		require.NoError(t, err)
 		assert.Equal(t, plain, got)
 	}
 
-	restored, err := stage.Encrypt(ctx, "test", plain)
+	restored, err := stage.Encrypt(ctx, kmsTestTenant, plain)
 	require.NoError(t, err)
 	assert.True(t, stage.IsCurrent(restored))
-	got, err := cutover.Decrypt(ctx, "test", restored)
+	got, err := cutover.Decrypt(ctx, kmsTestTenant, restored)
 	require.NoError(t, err)
 	assert.Equal(t, plain, got)
 
@@ -220,11 +258,11 @@ func TestKeyring_MigrateAndRollBack(t *testing.T) {
 	stub.deny = true
 	stub.mu.Unlock()
 
-	got, err = cutover.Encrypt(ctx, "test", plain)
+	got, err = cutover.Encrypt(ctx, kmsTestTenant, plain)
 	require.Error(t, err)
 	assert.Nil(t, got)
 	assert.NotContains(t, err.Error(), "private-value")
-	got, err = stage.Decrypt(ctx, "test", current)
+	got, err = stage.Decrypt(ctx, kmsTestTenant, current)
 	require.Error(t, err)
 	assert.Nil(t, got)
 	assert.NotContains(t, err.Error(), "private-value")
@@ -232,9 +270,9 @@ func TestKeyring_MigrateAndRollBack(t *testing.T) {
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
 
-	_, err = cutover.Encrypt(canceled, "test", plain)
+	_, err = cutover.Encrypt(canceled, kmsTestTenant, plain)
 	assert.ErrorIs(t, err, context.Canceled)
-	_, err = cutover.Encrypt(canceled, "test", make([]byte, 4097))
+	_, err = cutover.Encrypt(canceled, kmsTestTenant, make([]byte, 4097))
 	assert.ErrorIs(t, err, context.Canceled)
 }
 
@@ -250,11 +288,11 @@ func TestKeyring_KMSRotation(t *testing.T) {
 	require.NoError(t, err)
 
 	plain := bytes.Repeat([]byte("x"), 4097)
-	sealed, err := before.Encrypt(ctx, FieldSlackAccessToken, plain)
+	sealed, err := before.Encrypt(ctx, kmsTestTenant, plain)
 	require.NoError(t, err)
 
 	header := make([]byte, 78)
-	copy(header, "ProboKeyring\x01\x02one")
+	copy(header, "ProboKeyring\x02\x02one")
 	body, ok := bytes.CutPrefix(sealed, header)
 	require.True(t, ok)
 	require.Len(t, body, 29+2*(2+8))
@@ -263,7 +301,7 @@ func TestKeyring_KMSRotation(t *testing.T) {
 	assert.Equal(t, uint16(8), binary.BigEndian.Uint16(body[29:31]))
 	assert.Equal(t, uint16(8), binary.BigEndian.Uint16(body[39:41]))
 	assert.False(t, after.IsCurrent(sealed))
-	got, err := after.Decrypt(ctx, FieldSlackAccessToken, sealed)
+	got, err := after.Decrypt(ctx, kmsTestTenant, sealed)
 	require.NoError(t, err)
 	assert.Equal(t, plain, got)
 
@@ -271,7 +309,9 @@ func TestKeyring_KMSRotation(t *testing.T) {
 
 	stub.mu.Lock()
 	for _, req := range stub.records {
-		assert.Equal(t, hex.EncodeToString(header)+":slack.installation.access_token", req.EncryptionContext["field"])
+		assert.Len(t, req.EncryptionContext, 5)
+		assert.Equal(t, kmsTestTenant.String(), req.EncryptionContext["tenant"])
+		assert.Equal(t, hex.EncodeToString(header), req.EncryptionContext["keyring"])
 		assert.Equal(t, hex.EncodeToString(body[:29]), req.EncryptionContext["header"])
 		chunks = append(chunks, req.EncryptionContext["chunk"])
 	}
@@ -279,18 +319,70 @@ func TestKeyring_KMSRotation(t *testing.T) {
 	stub.mu.Unlock()
 	assert.ElementsMatch(t, []string{"0", "1"}, chunks)
 
-	current, err := after.Encrypt(ctx, FieldSlackAccessToken, got)
+	current, err := after.Encrypt(ctx, kmsTestTenant, got)
 	require.NoError(t, err)
 	assert.True(t, after.IsCurrent(current))
-	got, err = before.Decrypt(ctx, FieldSlackAccessToken, current)
+	got, err = before.Decrypt(ctx, kmsTestTenant, current)
 	require.NoError(t, err)
 	assert.Equal(t, plain, got)
 
-	_, err = after.Decrypt(ctx, FieldSlackRefreshToken, sealed)
+	_, err = after.Decrypt(ctx, gid.NewTenantID(), sealed)
 	require.Error(t, err)
-	_, err = after.Decrypt(ctx, FieldSlackAccessToken, bytes.Replace(sealed, []byte("one"), []byte("two"), 1))
+	_, err = after.Decrypt(ctx, kmsTestTenant, bytes.Replace(sealed, []byte("one"), []byte("two"), 1))
 	require.Error(t, err)
 
-	_, err = after.Decrypt(ctx, FieldSlackAccessToken, body)
+	_, err = after.Decrypt(ctx, kmsTestTenant, body)
 	require.Error(t, err)
+}
+
+func TestKeyring_RejectInvalidTagsWithoutFallback(t *testing.T) {
+	t.Parallel()
+
+	backend, stub := newTestKMS(t)
+	ring, err := NewKeyring(map[string]Backend{"one": backend}, "one")
+	require.NoError(t, err)
+
+	header := make([]byte, 78)
+	copy(header, "ProboKeyring\x02\x02one")
+
+	valid, err := ring.Encrypt(t.Context(), kmsTestTenant, []byte("payload"))
+	require.NoError(t, err)
+	require.True(t, bytes.HasPrefix(valid, header))
+
+	invalid := [][]byte{append([]byte("ProboKeyring:1:one:"), make([]byte, 80)...)}
+
+	for n := len("ProboKeyring"); n <= len(header); n++ {
+		invalid = append(invalid, valid[:n])
+	}
+
+	for _, index := range []int{12, 13, 14, 15, 17, 77} {
+		corrupt := bytes.Clone(valid)
+		corrupt[index] ^= 0xff
+		invalid = append(invalid, corrupt)
+	}
+
+	for _, data := range invalid {
+		assert.False(t, ring.IsCurrent(data))
+		got, err := ring.Decrypt(t.Context(), kmsTestTenant, data)
+		require.Error(t, err)
+		assert.Nil(t, got)
+	}
+
+	assert.Zero(t, stub.decrypts)
+
+	got, err := ring.Decrypt(t.Context(), kmsTestTenant, valid)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("payload"), got)
+	assert.Equal(t, 1, stub.decrypts)
+}
+
+func TestKeyring_UntaggedDataNeverUsesRemoteKey(t *testing.T) {
+	t.Parallel()
+
+	remote, stub := newTestKMS(t)
+	ring, err := NewKeyring(map[string]Backend{"v1": remote}, "v1")
+	require.NoError(t, err)
+	_, err = ring.Decrypt(t.Context(), kmsTestTenant, []byte("untagged"))
+	require.Error(t, err)
+	assert.Zero(t, stub.decrypts)
 }

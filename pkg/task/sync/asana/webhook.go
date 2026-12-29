@@ -35,7 +35,6 @@ import (
 	"go.gearno.de/kit/log"
 	"go.gearno.de/kit/pg"
 	"go.probo.inc/probo/pkg/coredata"
-	"go.probo.inc/probo/pkg/crypto/cipher"
 	"go.probo.inc/probo/pkg/gid"
 	client "go.probo.inc/probo/pkg/task/sync/asana/client"
 )
@@ -200,34 +199,79 @@ func (s *Service) asanaWebhookTarget(connectorID gid.GID, nonce string) (string,
 	return target, nil
 }
 
+// An Asana callback has no authenticated tenant scope. Require a persisted
+// Asana connector whose tenant_id matches both the URL ID and its organization
+// before using the tenant for either the pending or the registered secret.
+func loadAsanaWebhookOwner(
+	ctx context.Context,
+	conn pg.Querier,
+	connectorID gid.GID,
+) (*coredata.Connector, gid.TenantID, error) {
+	scope := coredata.NewScopeFromObjectID(connectorID)
+
+	connector := &coredata.Connector{}
+	if err := connector.LoadMetadataByID(ctx, conn, scope, connectorID); err != nil {
+		return nil, gid.NilTenant, fmt.Errorf("cannot load Asana connector: %w", err)
+	}
+
+	tenantID, err := coredata.EncryptionTenant(scope, connector.ID, connector.OrganizationID)
+	if err != nil || connector.Provider != coredata.ConnectorProviderAsana {
+		return nil, gid.NilTenant, coredata.ErrResourceNotFound
+	}
+
+	return connector, tenantID, nil
+}
+
 func (s *Service) StoreAsanaHookSecret(
 	ctx context.Context,
 	connectorID gid.GID,
 	nonce string,
 	secret string,
 ) error {
-	sealed, err := s.encryptionKey.Encrypt(ctx, cipher.FieldAsanaWebhookSecret, []byte(secret))
+	var (
+		handshake coredata.AsanaWebhookHandshake
+		tenantID  gid.TenantID
+	)
+
+	err := s.pg.WithConn(
+		ctx,
+		func(ctx context.Context, conn pg.Querier) error {
+			if err := handshake.LoadByNonce(ctx, conn, nonce); err != nil {
+				return fmt.Errorf("cannot load Asana webhook handshake: %w", err)
+			}
+
+			if handshake.ConnectorID != connectorID || len(handshake.SecretCiphertext) != 0 {
+				return coredata.ErrResourceNotFound
+			}
+
+			var err error
+
+			_, tenantID, err = loadAsanaWebhookOwner(ctx, conn, handshake.ConnectorID)
+
+			return err
+		},
+	)
+	if err != nil {
+		return err
+	}
+
+	// Release the database connection during KMS I/O. Update rechecks the
+	// nonce, connector and empty secret in case a competing callback won.
+	handshake.SecretCiphertext, err = coredata.EncryptSecret(
+		ctx,
+		s.encryptionKey,
+		tenantID,
+		&coredata.AsanaWebhookSecret{HookSecret: []byte(secret)},
+	)
 	if err != nil {
 		return fmt.Errorf("cannot encrypt Asana webhook secret: %w", err)
 	}
 
-	handshake := &coredata.AsanaWebhookHandshake{
-		Nonce:            nonce,
-		ConnectorID:      connectorID,
-		SecretCiphertext: sealed,
-		CreatedAt:        time.Now(),
+	if err := s.pg.WithConn(ctx, handshake.Update); err != nil {
+		return fmt.Errorf("cannot store Asana webhook secret: %w", err)
 	}
 
-	return s.pg.WithConn(
-		ctx,
-		func(ctx context.Context, conn pg.Querier) error {
-			if err := handshake.Update(ctx, conn); err != nil {
-				return fmt.Errorf("cannot store Asana webhook secret: %w", err)
-			}
-
-			return nil
-		},
-	)
+	return nil
 }
 
 func (s *Service) deleteAsanaWebhook(ctx context.Context, account asanaAccount, webhookGID string) {
@@ -276,22 +320,31 @@ func (s *Service) AsanaHookSecret(
 				return fmt.Errorf("cannot load Asana webhook handshake: %w", err)
 			}
 
-			if err == nil && handshake.ConnectorID == connectorID && len(handshake.SecretCiphertext) > 0 {
-				plain, err := s.encryptionKey.Decrypt(ctx, cipher.FieldAsanaWebhookSecret, handshake.SecretCiphertext)
+			if err == nil && (handshake.ConnectorID != connectorID || len(handshake.SecretCiphertext) == 0) {
+				return coredata.ErrResourceNotFound
+			}
+
+			connector, tenantID, err := loadAsanaWebhookOwner(ctx, conn, connectorID)
+			if err != nil {
+				return err
+			}
+
+			if len(handshake.SecretCiphertext) > 0 {
+				plain, err := coredata.DecryptSecret(
+					ctx,
+					s.encryptionKey,
+					tenantID,
+					handshake.SecretCiphertext,
+					&coredata.AsanaWebhookSecret{},
+				)
 				if err != nil {
 					return fmt.Errorf("cannot decrypt Asana webhook secret: %w", err)
 				}
 
 				secret = string(plain)
+				clear(plain)
 
 				return nil
-			}
-
-			scope := coredata.NewScopeFromObjectID(connectorID)
-
-			connector := &coredata.Connector{}
-			if err := connector.LoadMetadataByID(ctx, conn, scope, connectorID); err != nil {
-				return fmt.Errorf("cannot load Asana connector: %w", err)
 			}
 
 			settings, err := coredata.ConnectorSettings[coredata.AsanaConnectorSettings](connector)
@@ -304,7 +357,7 @@ func (s *Service) AsanaHookSecret(
 					continue
 				}
 
-				plain, err := s.openAsanaSecret(ctx, webhook.Secret)
+				plain, err := s.openAsanaSecret(ctx, tenantID, webhook.Secret)
 				if err != nil {
 					return fmt.Errorf("cannot open Asana webhook secret: %w", err)
 				}

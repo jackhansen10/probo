@@ -33,6 +33,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
+	"go.probo.inc/probo/pkg/gid"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -48,8 +49,9 @@ const (
 
 // KMS sends values directly to AWS KMS. No data key is generated or exported.
 type KMS struct {
-	client *kms.Client
-	keyARN string
+	client  *kms.Client
+	keyARN  string
+	keyring keyringHeader
 }
 
 func NewKMS(client *kms.Client, keyARN string) *KMS {
@@ -58,13 +60,23 @@ func NewKMS(client *kms.Client, keyARN string) *KMS {
 
 // The authenticated header binds every chunk to its version, random message
 // ID and total plaintext length. The context is public in CloudTrail.
-func kmsContext(fieldID FieldID, header []byte, index int) map[string]string {
-	return map[string]string{
+func (k *KMS) kmsContext(tenantID gid.TenantID, header []byte, index int) map[string]string {
+	metadata := map[string]string{
 		"purpose": "probod-data",
-		"field":   string(fieldID),
 		"header":  hex.EncodeToString(header),
 		"chunk":   strconv.Itoa(index),
 	}
+	if tenantID == gid.NilTenant {
+		metadata["probe"] = "startup"
+		return metadata
+	}
+
+	metadata["tenant"] = tenantID.String()
+	if k.keyring != (keyringHeader{}) {
+		metadata["keyring"] = hex.EncodeToString(k.keyring[:])
+	}
+
+	return metadata
 }
 
 func runChunks(ctx context.Context, count int, fn func(context.Context, int) error) error {
@@ -97,18 +109,48 @@ func runChunks(ctx context.Context, count int, fn func(context.Context, int) err
 	return ctx.Err()
 }
 
-func (k *KMS) Encrypt(ctx context.Context, fieldID FieldID, data []byte) ([]byte, error) {
-	if len(data) > kmsMaxValueSize || fieldID == "" {
-		return nil, errors.New("invalid KMS plaintext length or field ID")
+// Probe checks both permissions without inventing a tenant or accepting an
+// application payload. This context is never used for persisted values.
+func (k *KMS) Probe(ctx context.Context) error {
+	probe := []byte("probod startup")
+
+	sealed, err := k.encrypt(ctx, gid.NilTenant, probe)
+	if err != nil {
+		return fmt.Errorf("cannot verify KMS encryption access: %w", err)
 	}
 
+	got, err := k.decrypt(ctx, gid.NilTenant, sealed)
+	if err != nil {
+		return fmt.Errorf("cannot verify KMS decryption access: %w", err)
+	}
+
+	if !bytes.Equal(got, probe) {
+		return errors.New("unexpected KMS startup probe response")
+	}
+
+	return nil
+}
+
+func (k *KMS) Encrypt(ctx context.Context, tenantID gid.TenantID, data []byte) ([]byte, error) {
+	if !tenantID.IsValid() {
+		return nil, errMissingTenant
+	}
+
+	if len(data) > kmsMaxValueSize {
+		return nil, errors.New("invalid KMS plaintext length")
+	}
+
+	return k.encrypt(ctx, tenantID, data)
+}
+
+func (k *KMS) encrypt(ctx context.Context, tenantID gid.TenantID, data []byte) ([]byte, error) {
 	header := make([]byte, kmsHeaderSize)
 	copy(header, kmsV1)
 	rand.Read(header[len(kmsV1) : kmsHeaderSize-4])
 	binary.BigEndian.PutUint32(header[kmsHeaderSize-4:], uint32(len(data)))
 
-	// Legacy AES-GCM accepts empty values, while KMS requires at least one
-	// byte. The authenticated original length distinguishes this from {0}.
+	// KMS requires at least one byte. The authenticated original length
+	// distinguishes an empty value from a single zero byte.
 	if len(data) == 0 {
 		data = []byte{0}
 	}
@@ -126,7 +168,7 @@ func (k *KMS) Encrypt(ctx context.Context, fieldID FieldID, data []byte) ([]byte
 				&kms.EncryptInput{
 					KeyId:             &k.keyARN,
 					Plaintext:         data[start:min(start+kmsChunkSize, len(data))],
-					EncryptionContext: kmsContext(fieldID, header, i),
+					EncryptionContext: k.kmsContext(tenantID, header, i),
 				},
 			)
 			if err != nil {
@@ -155,9 +197,17 @@ func (k *KMS) Encrypt(ctx context.Context, fieldID FieldID, data []byte) ([]byte
 	return sealed, nil
 }
 
-func (k *KMS) Decrypt(ctx context.Context, fieldID FieldID, data []byte) ([]byte, error) {
-	if len(data) < kmsHeaderSize || !bytes.HasPrefix(data, []byte(kmsV1)) || fieldID == "" {
-		return nil, errors.New("invalid KMS ciphertext header or field ID")
+func (k *KMS) Decrypt(ctx context.Context, tenantID gid.TenantID, data []byte) ([]byte, error) {
+	if !tenantID.IsValid() {
+		return nil, errMissingTenant
+	}
+
+	return k.decrypt(ctx, tenantID, data)
+}
+
+func (k *KMS) decrypt(ctx context.Context, tenantID gid.TenantID, data []byte) ([]byte, error) {
+	if len(data) < kmsHeaderSize || !bytes.HasPrefix(data, []byte(kmsV1)) {
+		return nil, errors.New("invalid KMS ciphertext header")
 	}
 
 	header, remaining := data[:kmsHeaderSize], data[kmsHeaderSize:]
@@ -168,7 +218,6 @@ func (k *KMS) Decrypt(ctx context.Context, fieldID FieldID, data []byte) ([]byte
 	}
 
 	paddedSize := max(1, int(size))
-
 	blobs := make([][]byte, (paddedSize+kmsChunkSize-1)/kmsChunkSize)
 	for i := range blobs {
 		if len(remaining) < 2 {
@@ -198,7 +247,7 @@ func (k *KMS) Decrypt(ctx context.Context, fieldID FieldID, data []byte) ([]byte
 				&kms.DecryptInput{
 					KeyId:             &k.keyARN,
 					CiphertextBlob:    blobs[i],
-					EncryptionContext: kmsContext(fieldID, header, i),
+					EncryptionContext: k.kmsContext(tenantID, header, i),
 				},
 			)
 			if err != nil {

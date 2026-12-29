@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fxamacker/cbor/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.gearno.de/kit/pg"
@@ -38,48 +39,34 @@ import (
 )
 
 type unavailableBackend struct {
-	t       *testing.T
-	fieldID cipher.FieldID
+	t      *testing.T
+	tenant gid.TenantID
 }
 
-func (b unavailableBackend) Encrypt(ctx context.Context, fieldID cipher.FieldID, data []byte) ([]byte, error) {
+func (b unavailableBackend) Encrypt(ctx context.Context, tenant gid.TenantID, data []byte) ([]byte, error) {
 	assert.Same(b.t, b.t.Context(), ctx)
-	assert.Equal(b.t, b.fieldID, fieldID)
-	assert.Equal(b.t, []byte("secret"), data)
+	assert.Equal(b.t, b.tenant, tenant)
+
+	var record map[string][]byte
+	assert.NoError(b.t, cbor.Unmarshal(data, &record))
+	assert.Equal(b.t, map[string][]byte{"hook_secret": []byte("secret")}, record)
 
 	return nil, context.DeadlineExceeded
 }
 
-func (b unavailableBackend) Decrypt(ctx context.Context, fieldID cipher.FieldID, data []byte) ([]byte, error) {
+func (b unavailableBackend) Decrypt(ctx context.Context, tenant gid.TenantID, data []byte) ([]byte, error) {
 	assert.Same(b.t, b.t.Context(), ctx)
-	assert.Equal(b.t, b.fieldID, fieldID)
+	assert.Equal(b.t, b.tenant, tenant)
 	assert.Equal(b.t, []byte("sealed"), data)
 
 	return nil, context.DeadlineExceeded
 }
 
-func TestAsanaHookSecret_BackendFailure(t *testing.T) {
-	t.Parallel()
-
-	svc := &Service{encryptionKey: unavailableBackend{t: t, fieldID: cipher.FieldAsanaWebhookSecret}}
-	err := svc.StoreAsanaHookSecret(t.Context(), gid.Nil, "nonce", "secret")
-	assert.ErrorIs(t, err, context.DeadlineExceeded)
-
-	secret, err := svc.openAsanaSecret(t.Context(), base64.StdEncoding.EncodeToString([]byte("sealed")))
-	assert.ErrorIs(t, err, context.DeadlineExceeded)
-	assert.NotErrorIs(t, err, coredata.ErrResourceNotFound)
-	assert.Empty(t, secret)
-}
-
-func TestAsanaHookSecret_HandshakeAndSettingsShareField(t *testing.T) {
-	t.Parallel()
+func seedAsanaHandshake(t *testing.T, key cipher.Backend) coredata.AsanaWebhookHandshake {
+	t.Helper()
 
 	ctx := t.Context()
 	db := test.PGClient(t)
-	ring, err := cipher.NewKeyring(map[string]cipher.Backend{"v2": cipher.EncryptionKey{1}}, "v2")
-	require.NoError(t, err)
-
-	svc := &Service{pg: db, encryptionKey: ring}
 	id := gid.New(gid.NewTenantID(), coredata.ConnectorEntityType)
 	scope := coredata.NewScopeFromObjectID(id)
 	now := time.Now()
@@ -112,7 +99,7 @@ func TestAsanaHookSecret_HandshakeAndSettingsShareField(t *testing.T) {
 			return err
 		}
 
-		if err := connector.Insert(ctx, tx, scope, ring); err != nil {
+		if err := connector.Insert(ctx, tx, scope, key); err != nil {
 			return err
 		}
 
@@ -125,32 +112,145 @@ func TestAsanaHookSecret_HandshakeAndSettingsShareField(t *testing.T) {
 		}))
 	})
 
-	require.NoError(t, svc.StoreAsanaHookSecret(ctx, id, handshake.Nonce, "secret"))
-	got, err := svc.AsanaHookSecret(ctx, id, handshake.Nonce)
-	require.NoError(t, err)
-	assert.Equal(t, "secret", got)
+	return handshake
+}
 
-	require.NoError(t, db.WithTx(ctx, func(ctx context.Context, tx pg.Tx) error {
-		if err := handshake.Consume(ctx, tx); err != nil {
+func moveAsanaHandshakeToSettings(t *testing.T, svc *Service, h *coredata.AsanaWebhookHandshake) {
+	t.Helper()
+
+	scope := coredata.NewScopeFromObjectID(h.ConnectorID)
+
+	require.NoError(t, svc.pg.WithTx(t.Context(), func(ctx context.Context, tx pg.Tx) error {
+		if err := h.Consume(ctx, tx); err != nil {
 			return err
 		}
 
-		return svc.saveAsanaConnectorSettings(ctx, tx, scope, id, func(settings *coredata.AsanaConnectorSettings) error {
+		return svc.saveAsanaConnectorSettings(ctx, tx, scope, h.ConnectorID, func(settings *coredata.AsanaConnectorSettings) error {
 			settings.Webhooks = map[string]coredata.AsanaWebhookRegistration{
 				"project": {
 					GID:    "webhook",
-					Nonce:  handshake.Nonce,
-					Secret: base64.StdEncoding.EncodeToString(handshake.SecretCiphertext),
+					Nonce:  h.Nonce,
+					Secret: base64.StdEncoding.EncodeToString(h.SecretCiphertext),
 				},
 			}
 
 			return nil
 		})
 	}))
+}
 
-	plain, err := ring.Decrypt(ctx, "asana.webhook.secret", handshake.SecretCiphertext)
+func TestAsanaHookSecret_BackendFailure(t *testing.T) {
+	t.Parallel()
+
+	h := seedAsanaHandshake(t, cipher.EncryptionKey{})
+	svc := &Service{pg: test.PGClient(t), encryptionKey: unavailableBackend{t: t, tenant: h.ConnectorID.TenantID()}}
+	err := svc.StoreAsanaHookSecret(t.Context(), h.ConnectorID, h.Nonce, "secret")
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+
+	h.SecretCiphertext = []byte("sealed")
+	require.NoError(t, svc.pg.WithConn(t.Context(), h.Update))
+	secret, err := svc.AsanaHookSecret(t.Context(), h.ConnectorID, h.Nonce)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.NotErrorIs(t, err, coredata.ErrResourceNotFound)
+	assert.Empty(t, secret)
+}
+
+func TestAsanaHookSecret_RequiresMatchingOwnerBeforeCrypto(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	h := seedAsanaHandshake(t, cipher.EncryptionKey{})
+	other := seedAsanaHandshake(t, cipher.EncryptionKey{})
+	svc := &Service{pg: test.PGClient(t)} // No backend should be called.
+	assert.ErrorIs(t, svc.StoreAsanaHookSecret(ctx, other.ConnectorID, h.Nonce, "secret"), coredata.ErrResourceNotFound)
+	assert.ErrorIs(t, svc.StoreAsanaHookSecret(ctx, h.ConnectorID, "missing", "secret"), coredata.ErrResourceNotFound)
+
+	require.NoError(t, svc.pg.WithConn(ctx, func(ctx context.Context, conn pg.Querier) error {
+		_, err := conn.Exec(ctx, `UPDATE connectors SET tenant_id = $1 WHERE id = $2`, other.ConnectorID.TenantID(), h.ConnectorID)
+		return err
+	}))
+	assert.ErrorIs(t, svc.StoreAsanaHookSecret(ctx, h.ConnectorID, h.Nonce, "secret"), coredata.ErrResourceNotFound)
+
+	require.NoError(t, svc.pg.WithConn(ctx, func(ctx context.Context, conn pg.Querier) error {
+		const q = `UPDATE connectors SET organization_id = (SELECT organization_id FROM connectors WHERE id = $1) WHERE id = $2`
+
+		_, err := conn.Exec(ctx, q, h.ConnectorID, other.ConnectorID)
+
+		return err
+	}))
+	assert.ErrorIs(t, svc.StoreAsanaHookSecret(ctx, other.ConnectorID, other.Nonce, "secret"), coredata.ErrResourceNotFound)
+
+	h.SecretCiphertext = []byte("sealed")
+	require.NoError(t, svc.pg.WithConn(ctx, h.Update))
+	secret, err := svc.AsanaHookSecret(ctx, h.ConnectorID, h.Nonce)
+	assert.ErrorIs(t, err, coredata.ErrResourceNotFound)
+	assert.Empty(t, secret)
+}
+
+func TestAsanaHookSecret_RejectsOtherTenantCiphertext(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	ring, err := cipher.NewKeyring(map[string]cipher.Backend{"v2": cipher.EncryptionKey{1}}, "v2")
 	require.NoError(t, err)
-	assert.Equal(t, "secret", string(plain))
+
+	svc := &Service{pg: test.PGClient(t), encryptionKey: ring}
+	h := seedAsanaHandshake(t, ring)
+	other := seedAsanaHandshake(t, ring)
+
+	require.NoError(t, svc.StoreAsanaHookSecret(ctx, h.ConnectorID, h.Nonce, "secret"))
+	require.NoError(t, svc.pg.WithConn(ctx, func(ctx context.Context, conn pg.Querier) error {
+		if err := h.LoadByNonce(ctx, conn, h.Nonce); err != nil {
+			return err
+		}
+
+		other.SecretCiphertext = h.SecretCiphertext
+
+		return other.Update(ctx, conn)
+	}))
+	secret, err := svc.AsanaHookSecret(ctx, other.ConnectorID, other.Nonce)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, coredata.ErrResourceNotFound)
+	assert.Empty(t, secret)
+
+	// A consumed handshake must still be opened under the destination
+	// connector's tenant once its ciphertext has moved into settings.
+	moveAsanaHandshakeToSettings(t, svc, &other)
+	secret, err = svc.AsanaHookSecret(ctx, other.ConnectorID, other.Nonce)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, coredata.ErrResourceNotFound)
+	assert.Empty(t, secret)
+}
+
+func TestAsanaHookSecret_HandshakeAndSettingsShareRecord(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	db := test.PGClient(t)
+	ring, err := cipher.NewKeyring(map[string]cipher.Backend{"v2": cipher.EncryptionKey{1}}, "v2")
+	require.NoError(t, err)
+
+	svc := &Service{pg: db, encryptionKey: ring}
+	handshake := seedAsanaHandshake(t, ring)
+	id := handshake.ConnectorID
+
+	require.NoError(t, svc.StoreAsanaHookSecret(ctx, id, handshake.Nonce, "secret"))
+
+	replay := &Service{pg: db}
+	assert.ErrorIs(t, replay.StoreAsanaHookSecret(ctx, id, handshake.Nonce, "duplicate"), coredata.ErrResourceNotFound)
+
+	got, err := svc.AsanaHookSecret(ctx, id, handshake.Nonce)
+	require.NoError(t, err)
+	assert.Equal(t, "secret", got)
+
+	moveAsanaHandshakeToSettings(t, svc, &handshake)
+
+	plain, err := ring.Decrypt(ctx, id.TenantID(), handshake.SecretCiphertext)
+	require.NoError(t, err)
+
+	var record map[string][]byte
+	require.NoError(t, cbor.Unmarshal(plain, &record))
+	assert.Equal(t, map[string][]byte{"hook_secret": []byte("secret")}, record)
 
 	var missing coredata.AsanaWebhookHandshake
 
@@ -207,12 +307,17 @@ func TestAsanaHookSecret_ConsumeFollowsMigrationAndRollsBack(t *testing.T) {
 func TestAsanaAccountsFromConnectors_PreservesDecryptionFailure(t *testing.T) {
 	t.Parallel()
 
-	svc := &Service{encryptionKey: unavailableBackend{t: t, fieldID: cipher.FieldConnectorConnection}}
+	tenantID := gid.NewTenantID()
+	svc := &Service{encryptionKey: unavailableBackend{t: t, tenant: tenantID}}
 	accounts, err := svc.asanaAccountsFromConnectors(
 		t.Context(),
-		coredata.NewNoScope(),
+		coredata.NewScope(tenantID, gid.Nil),
 		[]*coredata.Connector{
-			{EncryptedConnection: []byte("sealed")},
+			{
+				ID:                  gid.New(tenantID, coredata.ConnectorEntityType),
+				OrganizationID:      gid.New(tenantID, coredata.OrganizationEntityType),
+				EncryptedConnection: []byte("sealed"),
+			},
 			{},
 		},
 	)

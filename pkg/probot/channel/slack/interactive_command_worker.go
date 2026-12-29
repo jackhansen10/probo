@@ -21,7 +21,9 @@
 package slack
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -41,7 +43,7 @@ import (
 
 type (
 	InteractiveInstallationResolver interface {
-		ClientByTeamID(ctx context.Context, teamID string) (*Client, *coredata.SlackbotInstallation, error)
+		GetByTeamID(ctx context.Context, teamID string) (*coredata.SlackbotInstallation, error)
 	}
 
 	InteractiveMessageResolver interface {
@@ -201,9 +203,26 @@ func (h *interactiveCommandHandler) dispatch(
 	ctx context.Context,
 	command *coredata.SlackbotInteractiveCommand,
 ) error {
-	raw, err := h.encryptionKey.Decrypt(ctx, cipher.FieldSlackInteractivePayload, command.EncryptedPayload)
+	tenant, err := command.PayloadTenant()
+	if err != nil {
+		return permanent(err)
+	}
+
+	raw, err := coredata.DecryptSecret(
+		ctx,
+		h.encryptionKey,
+		tenant,
+		command.EncryptedPayload,
+		&coredata.SlackInteractivePayload{},
+	)
 	if err != nil {
 		return fmt.Errorf("cannot decrypt command payload: %w", err)
+	}
+	defer clear(raw)
+
+	digest := sha256.Sum256(raw)
+	if !bytes.Equal(digest[:], command.RequestDigest) {
+		return permanent(errors.New("slack interactive command digest mismatch"))
 	}
 
 	payload, err := DecodeInteractivePayload(raw)
@@ -230,7 +249,7 @@ func (h *interactiveCommandHandler) dispatch(
 		return fmt.Errorf("slack interactive command dependencies are unavailable")
 	}
 
-	_, installation, err := h.installations.ClientByTeamID(ctx, payload.Team.ID)
+	installation, err := h.installations.GetByTeamID(ctx, payload.Team.ID)
 	if err != nil {
 		if errors.Is(err, ErrSlackbotNotInstalled) ||
 			errors.Is(err, coredata.ErrResourceNotFound) {
@@ -240,7 +259,11 @@ func (h *interactiveCommandHandler) dispatch(
 		return fmt.Errorf("cannot reload Slack installation: %w", err)
 	}
 
-	command.OrganizationID = &installation.OrganizationID
+	if !validInteractiveInstallation(installation, payload.Team.ID) ||
+		installation.OrganizationID != *command.OrganizationID ||
+		installation.TenantID != tenant {
+		return permanent(errors.New("slack installation does not own interactive command"))
+	}
 
 	binding, err := h.bindings.Lookup(ctx, payload.ActorSubject())
 	if err != nil {

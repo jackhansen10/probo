@@ -36,6 +36,14 @@ import (
 )
 
 type (
+	SlackRefreshToken struct {
+		RefreshToken []byte `cbor:"refresh_token"`
+	}
+
+	SlackAccessToken struct {
+		AccessToken []byte `cbor:"access_token"`
+	}
+
 	SlackbotInstallationStatus string
 
 	SlackbotInstallationCredentials struct {
@@ -45,6 +53,7 @@ type (
 
 	SlackbotInstallation struct {
 		ID                    gid.GID                    `db:"id"`
+		TenantID              gid.TenantID               `db:"tenant_id"`
 		OrganizationID        gid.GID                    `db:"organization_id"`
 		TeamID                string                     `db:"team_id"`
 		TeamName              *string                    `db:"team_name"`
@@ -58,6 +67,10 @@ type (
 		UpdatedAt             time.Time                  `db:"updated_at"`
 	}
 )
+
+func (s *SlackRefreshToken) secretBytes() *[]byte { return &s.RefreshToken }
+
+func (s *SlackAccessToken) secretBytes() *[]byte { return &s.AccessToken }
 
 const (
 	SlackbotInstallationStatusActive   SlackbotInstallationStatus = "ACTIVE"
@@ -103,6 +116,7 @@ func NewSlackbotInstallation(scope Scoper, organizationID gid.GID) *SlackbotInst
 
 	return &SlackbotInstallation{
 		ID:             gid.New(scope.GetTenantID(), SlackbotInstallationEntityType),
+		TenantID:       scope.GetTenantID(),
 		OrganizationID: organizationID,
 		Status:         SlackbotInstallationStatusActive,
 		CreatedAt:      now,
@@ -119,6 +133,7 @@ func (s *SlackbotInstallation) LoadByOrganizationID(
 	q := `
 SELECT
 	id,
+	tenant_id,
 	organization_id,
 	team_id,
 	team_name,
@@ -152,6 +167,7 @@ func (s *SlackbotInstallation) LoadByOrganizationIDForUpdate(
 	q := `
 SELECT
 	id,
+	tenant_id,
 	organization_id,
 	team_id,
 	team_name,
@@ -186,6 +202,7 @@ func (s *SlackbotInstallation) LoadByTeamID(
 	q := `
 SELECT
 	id,
+	tenant_id,
 	organization_id,
 	team_id,
 	team_name,
@@ -217,8 +234,9 @@ func (s *SlackbotInstallation) Upsert(
 	encryptionKey cipher.Backend,
 	credentials SlackbotInstallationCredentials,
 ) (bool, error) {
-	encryptedAccessToken, encryptedRefreshToken, err := encryptSlackbotInstallationCredentials(
+	encryptedAccessToken, encryptedRefreshToken, err := s.encryptCredentials(
 		ctx,
+		scope,
 		encryptionKey,
 		credentials,
 	)
@@ -270,8 +288,10 @@ ON CONFLICT (organization_id) DO UPDATE SET
 	scopes = EXCLUDED.scopes,
 	status = EXCLUDED.status,
 	updated_at = EXCLUDED.updated_at
+WHERE slackbot_installations.tenant_id = EXCLUDED.tenant_id
 RETURNING
 	id,
+	tenant_id,
 	organization_id,
 	team_id,
 	team_name,
@@ -325,6 +345,10 @@ RETURNING
 		return false, fmt.Errorf("cannot collect Slackbot installation upsert result: %w", err)
 	}
 
+	if _, err := installation.credentialTenant(scope); err != nil {
+		return false, err
+	}
+
 	*s = installation
 
 	return originalID == s.ID, nil
@@ -370,8 +394,9 @@ func (s *SlackbotInstallation) UpdateCredentials(
 	encryptionKey cipher.Backend,
 	credentials SlackbotInstallationCredentials,
 ) error {
-	encryptedAccessToken, encryptedRefreshToken, err := encryptSlackbotInstallationCredentials(
+	encryptedAccessToken, encryptedRefreshToken, err := s.encryptCredentials(
 		ctx,
+		scope,
 		encryptionKey,
 		credentials,
 	)
@@ -453,20 +478,30 @@ WHERE %s
 
 func (s *SlackbotInstallation) DecryptCredentials(
 	ctx context.Context,
+	scope Scoper,
 	encryptionKey cipher.Backend,
 ) (SlackbotInstallationCredentials, error) {
-	accessToken, err := encryptionKey.Decrypt(ctx, cipher.FieldSlackAccessToken, s.EncryptedAccessToken)
+	tenant, err := s.credentialTenant(scope)
+	if err != nil {
+		return SlackbotInstallationCredentials{}, err
+	}
+
+	accessToken, err := DecryptSecret(ctx, encryptionKey, tenant, s.EncryptedAccessToken, &SlackAccessToken{})
 	if err != nil {
 		return SlackbotInstallationCredentials{}, fmt.Errorf("cannot decrypt Slackbot access token: %w", err)
 	}
 
+	defer clear(accessToken)
+
 	credentials := SlackbotInstallationCredentials{AccessToken: string(accessToken)}
 
 	if len(s.EncryptedRefreshToken) > 0 {
-		refreshToken, err := encryptionKey.Decrypt(ctx, cipher.FieldSlackRefreshToken, s.EncryptedRefreshToken)
+		refreshToken, err := DecryptSecret(ctx, encryptionKey, tenant, s.EncryptedRefreshToken, &SlackRefreshToken{})
 		if err != nil {
 			return SlackbotInstallationCredentials{}, fmt.Errorf("cannot decrypt Slackbot refresh token: %w", err)
 		}
+
+		defer clear(refreshToken)
 
 		credentials.RefreshToken = new(string(refreshToken))
 	}
@@ -509,24 +544,49 @@ func (s *SlackbotInstallation) load(
 		return fmt.Errorf("cannot collect Slackbot installation: %w", err)
 	}
 
+	// Workspace discovery by team runs without a request scope. Verify the
+	// stored owner before callers derive a scope from the organization.
+	if _, err := installation.credentialTenant(NewScopeFromObjectID(installation.OrganizationID)); err != nil {
+		return err
+	}
+
 	*s = installation
 
 	return nil
 }
 
-func encryptSlackbotInstallationCredentials(
+func (s *SlackbotInstallation) credentialTenant(scope Scoper) (gid.TenantID, error) {
+	tenant, err := EncryptionTenant(scope, s.ID, s.OrganizationID)
+	if err != nil {
+		return gid.NilTenant, err
+	}
+
+	if tenant != s.TenantID {
+		return gid.NilTenant, errors.New("tenant mismatch for Slack installation")
+	}
+
+	return tenant, nil
+}
+
+func (s *SlackbotInstallation) encryptCredentials(
 	ctx context.Context,
+	scope Scoper,
 	encryptionKey cipher.Backend,
 	credentials SlackbotInstallationCredentials,
 ) ([]byte, []byte, error) {
-	encryptedAccessToken, err := encryptionKey.Encrypt(ctx, cipher.FieldSlackAccessToken, []byte(credentials.AccessToken))
+	tenant, err := s.credentialTenant(scope)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	encryptedAccessToken, err := EncryptSecret(ctx, encryptionKey, tenant, &SlackAccessToken{AccessToken: []byte(credentials.AccessToken)})
 	if err != nil {
 		return nil, nil, fmt.Errorf("cannot encrypt access token: %w", err)
 	}
 
 	var encryptedRefreshToken []byte
 	if credentials.RefreshToken != nil {
-		encryptedRefreshToken, err = encryptionKey.Encrypt(ctx, cipher.FieldSlackRefreshToken, []byte(*credentials.RefreshToken))
+		encryptedRefreshToken, err = EncryptSecret(ctx, encryptionKey, tenant, &SlackRefreshToken{RefreshToken: []byte(*credentials.RefreshToken)})
 		if err != nil {
 			return nil, nil, fmt.Errorf("cannot encrypt refresh token: %w", err)
 		}

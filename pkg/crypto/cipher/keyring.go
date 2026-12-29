@@ -23,17 +23,17 @@ package cipher
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"reflect"
 	"regexp"
-	"unicode/utf8"
+
+	"go.probo.inc/probo/pkg/gid"
 )
 
 const (
 	keyringMagic    = "ProboKeyring"
-	keyringVersion  = 0x01
+	keyringVersion  = 0x02
 	keyringAESGCM   = 0x01
 	keyringKMS      = 0x02
 	keyringIDOffset = len(keyringMagic) + 2
@@ -80,12 +80,8 @@ func newKeyringHeader(id string, backend Backend) keyringHeader {
 	return header
 }
 
-// KMS encryption context values are text, so encode the complete binary header.
-func (h keyringHeader) kmsField(fieldID FieldID) FieldID {
-	return FieldID(hex.EncodeToString(h[:])+":") + fieldID
-}
-
-// NewKeyring snapshots keys. Backends other than EncryptionKey must authenticate the field ID.
+// NewKeyring snapshots keys. Every reader must authenticate the complete
+// keyring header as well as the expected tenant.
 func NewKeyring(keys map[string]Backend, writeKey string) (*Keyring, error) {
 	k := &Keyring{keys: make(map[keyringHeader]Backend, len(keys))}
 	for id, backend := range keys {
@@ -103,7 +99,18 @@ func NewKeyring(keys map[string]Backend, writeKey string) (*Keyring, error) {
 		}
 
 		header := newKeyringHeader(id, backend)
-		k.keys[header] = backend
+		switch key := backend.(type) {
+		case EncryptionKey:
+			k.keys[header] = key
+		case *KMS:
+			// One KMS client can serve multiple names. Bind a private copy
+			// to this specific header, including the logical key ID.
+			remote := *key
+			remote.keyring = header
+			k.keys[header] = &remote
+		default:
+			return nil, fmt.Errorf("unsupported backend for key %q", id)
+		}
 
 		if id == writeKey {
 			k.writer = header
@@ -127,9 +134,9 @@ func (k *Keyring) IsCurrent(data []byte) bool {
 	return len(data) > len(k.writer) && bytes.HasPrefix(data, k.writer[:])
 }
 
-func (k *Keyring) Encrypt(ctx context.Context, fieldID FieldID, data []byte) ([]byte, error) {
-	if fieldID == "" || !utf8.ValidString(string(fieldID)) {
-		return nil, errors.New("invalid keyring field ID")
+func (k *Keyring) Encrypt(ctx context.Context, tenantID gid.TenantID, data []byte) ([]byte, error) {
+	if !tenantID.IsValid() {
+		return nil, errMissingTenant
 	}
 
 	backend := k.keys[k.writer]
@@ -139,9 +146,9 @@ func (k *Keyring) Encrypt(ctx context.Context, fieldID FieldID, data []byte) ([]
 		err    error
 	)
 	if local, ok := backend.(EncryptionKey); ok {
-		sealed, err = encrypt(data, local, append(k.writer[:], fieldID...))
+		sealed, err = encrypt(data, local, append(k.writer[:], tenantID[:]...))
 	} else {
-		sealed, err = backend.Encrypt(ctx, k.writer.kmsField(fieldID), data)
+		sealed, err = backend.Encrypt(ctx, tenantID, data)
 	}
 
 	if err != nil {
@@ -151,7 +158,11 @@ func (k *Keyring) Encrypt(ctx context.Context, fieldID FieldID, data []byte) ([]
 	return append(k.writer[:], sealed...), nil
 }
 
-func (k *Keyring) Decrypt(ctx context.Context, fieldID FieldID, data []byte) ([]byte, error) {
+func (k *Keyring) Decrypt(ctx context.Context, tenantID gid.TenantID, data []byte) ([]byte, error) {
+	if !tenantID.IsValid() {
+		return nil, errMissingTenant
+	}
+
 	if !bytes.HasPrefix(data, []byte(keyringMagic)) {
 		local, ok := k.keys[originalLocalHeader].(EncryptionKey)
 		if !ok {
@@ -161,8 +172,8 @@ func (k *Keyring) Decrypt(ctx context.Context, fieldID FieldID, data []byte) ([]
 		return Decrypt(data, local)
 	}
 
-	if len(data) <= len(k.writer) || fieldID == "" || !utf8.ValidString(string(fieldID)) {
-		return nil, errors.New("invalid keyring header or field ID")
+	if len(data) <= len(k.writer) {
+		return nil, errors.New("invalid keyring header")
 	}
 
 	header := keyringHeader(data)
@@ -174,8 +185,8 @@ func (k *Keyring) Decrypt(ctx context.Context, fieldID FieldID, data []byte) ([]
 
 	sealed := data[len(header):]
 	if local, ok := backend.(EncryptionKey); ok {
-		return decrypt(sealed, local, append(header[:], fieldID...))
+		return decrypt(sealed, local, append(header[:], tenantID[:]...))
 	}
 
-	return backend.Decrypt(ctx, header.kmsField(fieldID), sealed)
+	return backend.Decrypt(ctx, tenantID, sealed)
 }

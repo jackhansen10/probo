@@ -18,24 +18,36 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-package cipher
+package coredata
 
-// FieldID identifies the logical use of an encrypted value. These public IDs
-// are part of the authenticated format and must survive storage and Go renames.
-type FieldID string
+import (
+	"context"
+	"errors"
+	"fmt"
 
-const (
-	FieldConnectorConnection     FieldID = "connector.connection"
-	FieldCertificatePrivateKey   FieldID = "certificate.private_key"
-	FieldWebhookSigningSecret    FieldID = "webhook.signing_secret"
-	FieldSlackAccessToken        FieldID = "slack.installation.access_token"
-	FieldSlackRefreshToken       FieldID = "slack.installation.refresh_token"
-	FieldSlackBindResponseURL    FieldID = "slack.bind.response_url"
-	FieldSlackInteractivePayload FieldID = "slack.interactive_command.payload"
-
-	// Asana copies the handshake ciphertext into connector settings.
-	FieldAsanaWebhookSecret FieldID = "asana.webhook.secret"
-
-	// The KMS startup probe is never stored.
-	FieldKMSStartupProbe FieldID = "kms.startup_probe"
+	"go.gearno.de/kit/pg"
 )
+
+// CheckSlackEncryptionOwners blocks backfill and retirement of the original
+// local reader while released Slack writers have left unscoped ciphertext.
+func CheckSlackEncryptionOwners(ctx context.Context, conn pg.Querier) error {
+	const query = `
+SELECT EXISTS (
+    SELECT FROM slackbot_bind_callbacks
+    WHERE NOT slackbot_encryption_owner_valid(tenant_id, organization_id)
+) OR EXISTS (
+    SELECT FROM slackbot_interactive_commands
+    WHERE NOT slackbot_encryption_owner_valid(tenant_id, organization_id, id)
+)`
+
+	var unresolved bool
+	if err := conn.QueryRow(ctx, query).Scan(&unresolved); err != nil {
+		return fmt.Errorf("cannot check Slack encryption owners: %w", err)
+	}
+
+	if unresolved {
+		return errors.New("unresolved Slack ciphertext ownership: retain the original local v1 reader")
+	}
+
+	return nil
+}

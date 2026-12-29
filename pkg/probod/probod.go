@@ -386,6 +386,12 @@ func (impl *Implm) Run(
 		return fmt.Errorf("cannot migrate database schema: %w", err)
 	}
 
+	if keys := impl.cfg.Encryption; keys != nil && keys.Keys["v1"].Backend != "local" {
+		if err := pgClient.WithConn(ctx, coredata.CheckSlackEncryptionOwners); err != nil {
+			return fmt.Errorf("cannot start without a legacy encryption reader: %w", err)
+		}
+	}
+
 	geolocService := geoloc.NewService(pgClient)
 
 	populated, err := geolocService.IsPopulated(ctx)

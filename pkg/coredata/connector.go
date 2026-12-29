@@ -65,6 +65,10 @@ func (j *jsonRawMessageOrNull) Scan(src any) error {
 }
 
 type (
+	ConnectorConnection struct {
+		Connection []byte `cbor:"connection"`
+	}
+
 	Connector struct {
 		ID                  gid.GID                      `db:"id"`
 		OrganizationID      gid.GID                      `db:"organization_id"`
@@ -80,6 +84,8 @@ type (
 
 	Connectors []*Connector
 )
+
+func (s *ConnectorConnection) secretBytes() *[]byte { return &s.Connection }
 
 func (c *Connector) CursorKey(orderBy ConnectorOrderField) page.CursorKey {
 	switch orderBy {
@@ -146,6 +152,10 @@ func (c *Connector) LoadSlackMessagingConnector(
 	encryptionKey cipher.Backend,
 	organizationID gid.GID,
 ) error {
+	if _, err := EncryptionTenant(scope); err != nil {
+		return err
+	}
+
 	q := `
 SELECT
     id,
@@ -195,7 +205,7 @@ LIMIT 1;
 
 	*c = loadedConnector
 
-	if err := c.DecryptConnection(ctx, encryptionKey); err != nil {
+	if err := c.DecryptConnection(ctx, scope, encryptionKey); err != nil {
 		return fmt.Errorf("cannot decrypt connection: %w", err)
 	}
 
@@ -230,11 +240,15 @@ func (c *Connector) LoadByID(
 	connectorID gid.GID,
 	encryptionKey cipher.Backend,
 ) error {
+	if _, err := EncryptionTenant(scope); err != nil {
+		return err
+	}
+
 	if err := c.LoadMetadataByID(ctx, conn, scope, connectorID); err != nil {
 		return err
 	}
 
-	if err := c.DecryptConnection(ctx, encryptionKey); err != nil {
+	if err := c.DecryptConnection(ctx, scope, encryptionKey); err != nil {
 		return fmt.Errorf("cannot decrypt connection: %w", err)
 	}
 
@@ -497,6 +511,7 @@ FOR UPDATE
 }
 
 // LockByID locks the connector row for the rest of the caller's transaction.
+// If supplied, the organization must also match the stored owner.
 // It does not load the row into the receiver. SyncStandaloneAccount calls it
 // before the account check, because FOR UPDATE on a missing account row locks
 // nothing and two syncs would both insert.
@@ -507,7 +522,7 @@ func (c *Connector) LockByID(
 ) error {
 	q := `
 SELECT
-    id
+    organization_id
 FROM
     connectors
 WHERE
@@ -521,15 +536,19 @@ FOR UPDATE
 	args := pgx.StrictNamedArgs{"id": c.ID}
 	maps.Copy(args, scope.SQLArguments())
 
-	var id gid.GID
+	var organizationID gid.GID
 
-	err := conn.QueryRow(ctx, q, args).Scan(&id)
+	err := conn.QueryRow(ctx, q, args).Scan(&organizationID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrResourceNotFound
 		}
 
 		return fmt.Errorf("cannot query connectors: %w", err)
+	}
+
+	if c.OrganizationID != gid.Nil && c.OrganizationID != organizationID {
+		return ErrResourceNotFound
 	}
 
 	return nil
@@ -612,6 +631,11 @@ func (c *Connector) Insert(
 	scope Scoper,
 	encryptionKey cipher.Backend,
 ) error {
+	tenantID, err := EncryptionTenant(scope, c.ID, c.OrganizationID)
+	if err != nil {
+		return err
+	}
+
 	q := `
 INSERT INTO connectors (
 	id,
@@ -653,14 +677,9 @@ INSERT INTO connectors (
 		}
 	}
 
-	connection, err := json.Marshal(c.Connection)
+	encryptedConnection, err := c.encryptConnection(ctx, encryptionKey, tenantID)
 	if err != nil {
-		return fmt.Errorf("cannot marshal connection: %w", err)
-	}
-
-	encryptedConnection, err := encryptionKey.Encrypt(ctx, cipher.FieldConnectorConnection, connection)
-	if err != nil {
-		return fmt.Errorf("cannot encrypt connection: %w", err)
+		return err
 	}
 
 	var settingsArg any
@@ -670,7 +689,7 @@ INSERT INTO connectors (
 
 	args := pgx.StrictNamedArgs{
 		"id":                   c.ID,
-		"tenant_id":            scope.GetTenantID(),
+		"tenant_id":            tenantID,
 		"organization_id":      c.OrganizationID,
 		"provider":             c.Provider,
 		"protocol":             c.Protocol,
@@ -800,6 +819,11 @@ func (c *Connector) Update(
 	scope Scoper,
 	encryptionKey cipher.Backend,
 ) error {
+	tenantID, err := EncryptionTenant(scope, c.ID, c.OrganizationID)
+	if err != nil {
+		return err
+	}
+
 	q := `
 UPDATE connectors
 SET
@@ -829,14 +853,13 @@ WHERE
 		}
 	}
 
-	connection, err := json.Marshal(c.Connection)
-	if err != nil {
-		return fmt.Errorf("cannot marshal connection: %w", err)
+	if err := c.LockByID(ctx, conn, scope); err != nil {
+		return err
 	}
 
-	encryptedConnection, err := encryptionKey.Encrypt(ctx, cipher.FieldConnectorConnection, connection)
+	encryptedConnection, err := c.encryptConnection(ctx, encryptionKey, tenantID)
 	if err != nil {
-		return fmt.Errorf("cannot encrypt connection: %w", err)
+		return err
 	}
 
 	var settingsArg any
@@ -957,6 +980,11 @@ func (c *Connector) UpdateConnection(
 	scope Scoper,
 	encryptionKey cipher.Backend,
 ) error {
+	tenantID, err := EncryptionTenant(scope, c.ID, c.OrganizationID)
+	if err != nil {
+		return err
+	}
+
 	q := `
 UPDATE connectors
 SET
@@ -973,14 +1001,13 @@ WHERE
 		return fmt.Errorf("connection is nil")
 	}
 
-	connection, err := json.Marshal(c.Connection)
-	if err != nil {
-		return fmt.Errorf("cannot marshal connection: %w", err)
+	if err := c.LockByID(ctx, conn, scope); err != nil {
+		return err
 	}
 
-	encryptedConnection, err := encryptionKey.Encrypt(ctx, cipher.FieldConnectorConnection, connection)
+	encryptedConnection, err := c.encryptConnection(ctx, encryptionKey, tenantID)
 	if err != nil {
-		return fmt.Errorf("cannot encrypt connection: %w", err)
+		return err
 	}
 
 	args := pgx.StrictNamedArgs{
@@ -1004,18 +1031,43 @@ WHERE
 	return nil
 }
 
+func (c *Connector) encryptConnection(
+	ctx context.Context,
+	encryptionKey cipher.Backend,
+	tenantID gid.TenantID,
+) ([]byte, error) {
+	connection, err := json.Marshal(c.Connection)
+	if err != nil {
+		return nil, fmt.Errorf("cannot marshal connection: %w", err)
+	}
+
+	encrypted, err := EncryptSecret(ctx, encryptionKey, tenantID, &ConnectorConnection{Connection: connection})
+	if err != nil {
+		return nil, fmt.Errorf("cannot encrypt connection: %w", err)
+	}
+
+	return encrypted, nil
+}
+
 // DecryptConnection hydrates Connection from EncryptedConnection already
 // present on the struct. Call it after a metadata or list load instead of
-// LoadByID, which would query the same row again.
-func (c *Connector) DecryptConnection(ctx context.Context, encryptionKey cipher.Backend) error {
+// LoadByID, passing the same tenant scope used to load the row.
+func (c *Connector) DecryptConnection(ctx context.Context, scope Scoper, encryptionKey cipher.Backend) error {
+	tenantID, err := EncryptionTenant(scope, c.ID, c.OrganizationID)
+	if err != nil {
+		return err
+	}
+
 	if len(c.EncryptedConnection) == 0 {
 		return nil
 	}
 
-	decryptedConnection, err := encryptionKey.Decrypt(ctx, cipher.FieldConnectorConnection, c.EncryptedConnection)
+	decryptedConnection, err := DecryptSecret(ctx, encryptionKey, tenantID, c.EncryptedConnection, &ConnectorConnection{})
 	if err != nil {
 		return fmt.Errorf("cannot decrypt connection for %s: %w", c.Provider, err)
 	}
+
+	defer clear(decryptedConnection)
 
 	c.Connection, err = connectorprotocol.UnmarshalConnection(c.Protocol.String(), c.Provider.String(), decryptedConnection)
 	if err != nil {

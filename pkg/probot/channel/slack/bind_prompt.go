@@ -36,6 +36,7 @@ import (
 	"go.gearno.de/kit/pg"
 	"go.probo.inc/probo/pkg/coredata"
 	"go.probo.inc/probo/pkg/crypto/cipher"
+	"go.probo.inc/probo/pkg/gid"
 	"go.probo.inc/probo/pkg/probot/identitybinding"
 )
 
@@ -68,6 +69,7 @@ func NewBindPromptService(
 
 func (s *BindPromptService) RememberResponseURL(
 	ctx context.Context,
+	organizationID gid.GID,
 	teamID string,
 	userID string,
 	responseURL string,
@@ -81,13 +83,45 @@ func (s *BindPromptService) RememberResponseURL(
 		return fmt.Errorf("cannot normalize Slack response URL: %w", err)
 	}
 
-	encrypted, err := s.encryptionKey.Encrypt(ctx, cipher.FieldSlackBindResponseURL, []byte(normalized))
+	if teamID == "" || userID == "" || organizationID.EntityType() != coredata.OrganizationEntityType {
+		return ErrSlackbotNotInstalled
+	}
+
+	scope := coredata.NewScopeFromObjectID(organizationID)
+
+	var installation coredata.SlackbotInstallation
+
+	err = s.pg.WithConn(
+		ctx,
+		func(ctx context.Context, conn pg.Querier) error {
+			return installation.LoadByTeamID(ctx, conn, scope, teamID)
+		},
+	)
+	if err != nil {
+		return fmt.Errorf("cannot load Slack bind installation: %w", err)
+	}
+
+	if installation.OrganizationID != organizationID ||
+		installation.Status != coredata.SlackbotInstallationStatusActive ||
+		installation.ID.EntityType() != coredata.SlackbotInstallationEntityType {
+		return ErrSlackbotNotInstalled
+	}
+
+	encrypted, err := coredata.EncryptSecret(
+		ctx,
+		s.encryptionKey,
+		installation.TenantID,
+		&coredata.SlackBindResponse{ResponseURL: []byte(normalized)},
+	)
 	if err != nil {
 		return fmt.Errorf("cannot encrypt Slack bind response URL: %w", err)
 	}
 
 	now := s.now()
 	callback := coredata.SlackbotBindCallback{
+		InstallationID:       installation.ID,
+		TenantID:             installation.TenantID,
+		OrganizationID:       organizationID,
 		TeamID:               teamID,
 		UserID:               userID,
 		EncryptedResponseURL: encrypted,
@@ -121,25 +155,12 @@ func (s *BindPromptService) BindingConfirmed(
 	err := s.pg.WithConn(
 		ctx,
 		func(ctx context.Context, conn pg.Querier) error {
-			if err := callback.LoadByTeamAndUser(
+			return callback.LoadByTeamAndUser(
 				ctx,
 				conn,
 				subject.ExternalTenantID,
 				subject.ExternalUserID,
-			); err != nil {
-				return fmt.Errorf("cannot load Slack bind callback: %w", err)
-			}
-
-			if err := coredata.DeleteSlackbotBindCallback(
-				ctx,
-				conn,
-				subject.ExternalTenantID,
-				subject.ExternalUserID,
-			); err != nil {
-				return fmt.Errorf("cannot delete Slack bind callback: %w", err)
-			}
-
-			return nil
+			)
 		},
 	)
 	if err != nil {
@@ -150,13 +171,43 @@ func (s *BindPromptService) BindingConfirmed(
 		return fmt.Errorf("cannot load Slack bind callback: %w", err)
 	}
 
-	if s.now().After(callback.ExpiresAt) {
-		return nil
+	var (
+		plaintext []byte
+		consumed  bool
+	)
+
+	expired := !s.now().Before(callback.ExpiresAt)
+	if !expired {
+		plaintext, err = coredata.DecryptSecret(
+			ctx,
+			s.encryptionKey,
+			callback.TenantID,
+			callback.EncryptedResponseURL,
+			&coredata.SlackBindResponse{},
+		)
+		if err != nil {
+			return fmt.Errorf("cannot decrypt Slack bind response URL: %w", err)
+		}
+
+		defer clear(plaintext)
 	}
 
-	plaintext, err := s.encryptionKey.Decrypt(ctx, cipher.FieldSlackBindResponseURL, callback.EncryptedResponseURL)
+	err = s.pg.WithConn(
+		ctx,
+		func(ctx context.Context, conn pg.Querier) error {
+			var err error
+
+			consumed, err = callback.Consume(ctx, conn)
+
+			return err
+		},
+	)
 	if err != nil {
-		return fmt.Errorf("cannot decrypt Slack bind response URL: %w", err)
+		return fmt.Errorf("cannot consume Slack bind callback: %w", err)
+	}
+
+	if !consumed || expired || !s.now().Before(callback.ExpiresAt) {
+		return nil
 	}
 
 	if err := s.replaceEphemeral(ctx, string(plaintext), bindSlashLinkedText); err != nil {

@@ -31,6 +31,7 @@ import (
 	"go.gearno.de/kit/log"
 	"go.gearno.de/kit/pg"
 	"go.gearno.de/kit/worker"
+	"go.probo.inc/probo/pkg/coredata"
 )
 
 type (
@@ -106,7 +107,9 @@ FOR UPDATE`
 		return fmt.Errorf("cannot confirm encryption migration lease: %w", err)
 	}
 
-	return nil
+	// An older process could have inserted a row behind the cursor since
+	// preflight. Do not commit another conversion or certify a pass over it.
+	return coredata.CheckSlackEncryptionOwners(ctx, tx)
 }
 
 func (h *handler) Process(ctx context.Context, task claim) error {
@@ -131,6 +134,10 @@ func (h *handler) process(ctx context.Context, task claim) (Stats, bool, error) 
 
 	if task.source < 0 || task.source > len(sources) {
 		return Stats{}, false, errors.New("invalid encryption migration cursor")
+	}
+
+	if err := h.db.WithConn(ctx, coredata.CheckSlackEncryptionOwners); err != nil {
+		return Stats{}, false, fmt.Errorf("cannot start encryption batch: %w", err)
 	}
 
 	m := migration{db: h.db, target: h.target, claim: &task}

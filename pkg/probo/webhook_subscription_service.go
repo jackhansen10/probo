@@ -162,13 +162,18 @@ func (s WebhookSubscriptionService) Create(
 		return nil, err
 	}
 
+	tenantID, err := coredata.EncryptionTenant(scope, req.OrganizationID)
+	if err != nil {
+		return nil, err
+	}
+
 	now := time.Now()
 
 	var wc *coredata.WebhookSubscription
 
 	organization := &coredata.Organization{}
 
-	err := s.svc.pg.WithTx(
+	err = s.svc.pg.WithTx(
 		ctx,
 		func(ctx context.Context, conn pg.Tx) error {
 			if err := organization.LoadByID(ctx, conn, scope, req.OrganizationID); err != nil {
@@ -176,7 +181,7 @@ func (s WebhookSubscriptionService) Create(
 			}
 
 			wc = &coredata.WebhookSubscription{
-				ID:             gid.New(organization.ID.TenantID(), coredata.WebhookSubscriptionEntityType),
+				ID:             gid.New(tenantID, coredata.WebhookSubscriptionEntityType),
 				OrganizationID: organization.ID,
 				EndpointURL:    req.EndpointURL,
 				SelectedEvents: req.SelectedEvents,
@@ -184,7 +189,7 @@ func (s WebhookSubscriptionService) Create(
 				UpdatedAt:      now,
 			}
 
-			if _, err := wc.GenerateSigningSecret(ctx, s.svc.encryptionKey); err != nil {
+			if _, err := wc.GenerateSigningSecret(ctx, scope, s.svc.encryptionKey); err != nil {
 				return fmt.Errorf("cannot generate signing secret: %w", err)
 			}
 
@@ -263,7 +268,7 @@ func (s WebhookSubscriptionService) GetSigningSecret(
 		return "", err
 	}
 
-	return wc.DecryptSigningSecret(ctx, s.svc.encryptionKey)
+	return wc.DecryptSigningSecret(ctx, scope, s.svc.encryptionKey)
 }
 
 func (s WebhookSubscriptionService) ListEventsForSubscriptionID(

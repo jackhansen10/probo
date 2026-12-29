@@ -30,7 +30,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"go.gearno.de/kit/pg"
+	"go.probo.inc/probo/pkg/coredata"
 	"go.probo.inc/probo/pkg/crypto/cipher"
+	"go.probo.inc/probo/pkg/gid"
 )
 
 const batchSize = 8
@@ -50,18 +52,24 @@ type (
 	}
 
 	source struct {
-		name       string
-		fieldID    cipher.FieldID
-		selectSQL  string
-		updateSQL  string
-		jsonSecret bool
-		allowEmpty bool
+		name          string
+		newRecord     func() coredata.Secret
+		ownerType     uint16
+		selectSQL     string
+		updateSQL     string
+		compositeKey  bool
+		jsonSecret    bool
+		allowEmpty    bool
+		indirectOwner bool
 	}
 
 	record struct {
-		ID   string
-		Sub  string
-		Data []byte
+		ID             string
+		Sub            string
+		Data           []byte
+		OwnerID        string
+		TenantID       string
+		OrganizationID string
 	}
 
 	migration struct {
@@ -72,47 +80,96 @@ type (
 	}
 )
 
-func column(table, key, subkey, columnName string, fieldID cipher.FieldID, allowEmpty bool) source {
-	if subkey == "" {
-		subkey = "''::text"
-	}
+func recordFor[T any, P interface {
+	*T
+	coredata.Secret
+}]() coredata.Secret {
+	return P(new(T))
+}
 
+func column(table, columnName string, newRecord func() coredata.Secret, ownerType uint16, allowEmpty bool) source {
 	return source{
 		name:       table + "." + columnName,
-		fieldID:    fieldID,
+		newRecord:  newRecord,
+		ownerType:  ownerType,
 		allowEmpty: allowEmpty,
 		selectSQL: fmt.Sprintf(
-			`SELECT %s AS id, %s AS sub, %s AS data FROM %s`,
-			key,
-			subkey,
+			`SELECT id, ''::text AS sub, %s AS data, id AS owner_id, tenant_id, organization_id FROM %s`,
 			columnName,
 			table,
 		),
 		updateSQL: fmt.Sprintf(
-			`UPDATE %[1]s SET %[2]s = @new WHERE (%[3]s, %[4]s) = (@id, @sub) AND %[2]s = @old`,
+			`UPDATE %[1]s SET %[2]s = @new WHERE id = @id AND %[2]s = @old
+    AND tenant_id = @tenant_id AND organization_id = @organization_id`,
 			table,
 			columnName,
-			key,
-			subkey,
 		),
 	}
 }
 
+// Source indexes are persisted. Do not reorder them across deployments.
 var sources = []source{
-	column("connectors", "id", "", "encrypted_connection", cipher.FieldConnectorConnection, true),
-	column("certificates", "id", "", "encrypted_ssl_private_key", cipher.FieldCertificatePrivateKey, true),
-	column("webhook_subscriptions", "id", "", "encrypted_signing_secret", cipher.FieldWebhookSigningSecret, false),
-	column("slackbot_installations", "id", "", "encrypted_access_token", cipher.FieldSlackAccessToken, false),
-	column("slackbot_installations", "id", "", "encrypted_refresh_token", cipher.FieldSlackRefreshToken, true),
-	column("slackbot_bind_callbacks", "team_id", "user_id", "encrypted_response_url", cipher.FieldSlackBindResponseURL, false),
-	column("slackbot_interactive_commands", "id", "", "encrypted_payload", cipher.FieldSlackInteractivePayload, false),
-	column("asana_webhook_handshakes", "nonce", "", "secret_ciphertext", cipher.FieldAsanaWebhookSecret, true),
+	column("connectors", "encrypted_connection", recordFor[coredata.ConnectorConnection], coredata.ConnectorEntityType, true),
 	{
-		name:       "connectors.settings.webhooks.secret",
-		fieldID:    cipher.FieldAsanaWebhookSecret,
-		jsonSecret: true,
+		name:       "certificates.encrypted_ssl_private_key",
+		newRecord:  recordFor[coredata.CertificatePrivateKey],
+		ownerType:  coredata.CertificateEntityType,
+		allowEmpty: true,
 		selectSQL: `
-SELECT id, hook.key AS sub, hook.value -> 'secret' AS data
+SELECT id, ''::text AS sub, encrypted_ssl_private_key AS data, id AS owner_id, tenant_id, ''::text AS organization_id
+FROM certificates`,
+		updateSQL: `
+UPDATE certificates SET encrypted_ssl_private_key = @new
+WHERE id = @id AND tenant_id = @tenant_id AND encrypted_ssl_private_key = @old`,
+	},
+	column("webhook_subscriptions", "encrypted_signing_secret", recordFor[coredata.WebhookSigningSecret], coredata.WebhookSubscriptionEntityType, false),
+	column("slackbot_installations", "encrypted_access_token", recordFor[coredata.SlackAccessToken], coredata.SlackbotInstallationEntityType, false),
+	column("slackbot_installations", "encrypted_refresh_token", recordFor[coredata.SlackRefreshToken], coredata.SlackbotInstallationEntityType, true),
+	{
+		name:         "slackbot_bind_callbacks.encrypted_response_url",
+		newRecord:    recordFor[coredata.SlackBindResponse],
+		ownerType:    coredata.OrganizationEntityType,
+		compositeKey: true,
+		selectSQL: `
+SELECT team_id AS id, user_id AS sub, encrypted_response_url AS data, organization_id AS owner_id, tenant_id, organization_id
+FROM slackbot_bind_callbacks`,
+		updateSQL: `
+UPDATE slackbot_bind_callbacks SET encrypted_response_url = @new
+WHERE team_id = @id AND user_id = @sub AND encrypted_response_url = @old
+    AND tenant_id = @tenant_id AND organization_id = @organization_id`,
+	},
+	column("slackbot_interactive_commands", "encrypted_payload", recordFor[coredata.SlackInteractivePayload], coredata.SlackbotInteractiveCommandEntityType, false),
+	// LEFT JOIN keeps orphaned ciphertext in the page. NULL owner columns
+	// fail the scan rather than silently advancing the cursor. At write time
+	// lock the owner through commit, even for changes to non-key columns.
+	{
+		name:          "asana_webhook_handshakes.secret_ciphertext",
+		newRecord:     recordFor[coredata.AsanaWebhookSecret],
+		ownerType:     coredata.ConnectorEntityType,
+		indirectOwner: true,
+		selectSQL: `
+SELECT h.nonce AS id, ''::text AS sub, h.secret_ciphertext AS data, h.connector_id AS owner_id, c.tenant_id, c.organization_id
+FROM asana_webhook_handshakes h
+LEFT JOIN connectors c ON c.id = h.connector_id AND c.provider = 'ASANA'
+WHERE octet_length(h.secret_ciphertext) > 0`,
+		updateSQL: `
+UPDATE asana_webhook_handshakes SET secret_ciphertext = @new
+WHERE nonce = @id AND connector_id = @owner_id AND secret_ciphertext = @old
+    AND EXISTS (
+        SELECT FROM connectors
+        WHERE id = @owner_id AND provider = 'ASANA'
+            AND tenant_id = @tenant_id AND organization_id = @organization_id
+        FOR SHARE
+    )`,
+	},
+	{
+		name:         "connectors.settings.webhooks.secret",
+		newRecord:    recordFor[coredata.AsanaWebhookSecret],
+		ownerType:    coredata.ConnectorEntityType,
+		jsonSecret:   true,
+		compositeKey: true,
+		selectSQL: `
+SELECT id, hook.key AS sub, hook.value -> 'secret' AS data, id AS owner_id, tenant_id, organization_id
 FROM connectors
 CROSS JOIN LATERAL jsonb_each(NULLIF(settings -> 'webhooks', 'null'::jsonb)) AS hook
 WHERE provider = 'ASANA' AND hook.value ->> 'secret' <> ''`,
@@ -120,13 +177,14 @@ WHERE provider = 'ASANA' AND hook.value ->> 'secret' <> ''`,
 UPDATE connectors
 SET settings = jsonb_set(settings, ARRAY['webhooks', @sub::text, 'secret'], @new::jsonb, false)
 WHERE id = @id AND provider = 'ASANA'
+    AND tenant_id = @tenant_id AND organization_id = @organization_id
     AND settings #> ARRAY['webhooks', @sub::text, 'secret'] = @old::jsonb`,
 	},
 }
 
 func (m *migration) page(ctx context.Context, src source) (bool, error) {
 	query := fmt.Sprintf(
-		`SELECT id, sub, data FROM (%s) AS secrets
+		`SELECT id, sub, data, owner_id, tenant_id, organization_id FROM (%s) AS secrets
 WHERE (id, sub) >= (@id, @sub) AND (@first OR (id, sub) <> (@id, @sub))
 ORDER BY id, sub LIMIT @limit`,
 		src.selectSQL,
@@ -157,12 +215,17 @@ ORDER BY id, sub LIMIT @limit`,
 	}
 
 	for _, row := range batch {
+		tenantID, err := row.tenant(src.ownerType)
+		if err != nil {
+			return false, err
+		}
+
 		if len(row.Data) == 0 && src.allowEmpty {
 			continue
 		}
 
 		m.stats.Scanned++
-		if err := m.process(ctx, src, row); err != nil {
+		if err := m.process(ctx, src, row, tenantID); err != nil {
 			return false, fmt.Errorf("cannot process ciphertext %d: %w", m.stats.Scanned, err)
 		}
 	}
@@ -177,7 +240,36 @@ ORDER BY id, sub LIMIT @limit`,
 	return true, nil
 }
 
-func (m *migration) process(ctx context.Context, src source, row record) error {
+func (r record) tenant(ownerType uint16) (gid.TenantID, error) {
+	var tenantID gid.TenantID
+	if err := tenantID.Scan(r.TenantID); err != nil || tenantID.String() != r.TenantID {
+		return gid.NilTenant, errors.New("cannot validate ciphertext tenant")
+	}
+
+	owner, err := gid.ParseGID(r.OwnerID)
+	if err != nil || owner.EntityType() != ownerType || owner.String() != r.OwnerID {
+		return gid.NilTenant, errors.New("cannot validate ciphertext owner")
+	}
+
+	scope := coredata.NewScope(tenantID, gid.Nil)
+	if ownerType == coredata.CertificateEntityType {
+		return coredata.EncryptionTenant(scope, owner)
+	}
+
+	org, err := gid.ParseGID(r.OrganizationID)
+	if err != nil || org.EntityType() != coredata.OrganizationEntityType || org.String() != r.OrganizationID {
+		return gid.NilTenant, errors.New("cannot validate ciphertext organization")
+	}
+
+	if ownerType == coredata.SlackbotInteractiveCommandEntityType {
+		command := coredata.SlackbotInteractiveCommand{ID: owner, TenantID: &tenantID, OrganizationID: &org}
+		return command.PayloadTenant()
+	}
+
+	return coredata.EncryptionTenant(scope, owner, org)
+}
+
+func (m *migration) process(ctx context.Context, src source, row record, tenantID gid.TenantID) error {
 	data := row.Data
 
 	if src.jsonSecret {
@@ -195,13 +287,15 @@ func (m *migration) process(ctx context.Context, src source, row record) error {
 		return nil
 	}
 
-	plain, err := m.target.Decrypt(ctx, src.fieldID, data)
+	payload := src.newRecord()
+
+	plain, err := coredata.DecryptSecret(ctx, m.target, tenantID, data, payload)
 	if err != nil {
 		return errors.New("cannot decrypt stored value")
 	}
 	defer clear(plain)
 
-	next, err := m.target.Encrypt(ctx, src.fieldID, plain)
+	next, err := coredata.EncryptSecret(ctx, m.target, tenantID, payload)
 	if err != nil {
 		return errors.New("cannot encrypt replacement")
 	}
@@ -210,7 +304,7 @@ func (m *migration) process(ctx context.Context, src source, row record) error {
 		return errors.New("cannot migrate to unexpected ciphertext format")
 	}
 
-	verified, err := m.target.Decrypt(ctx, src.fieldID, next)
+	verified, err := coredata.DecryptSecret(ctx, m.target, tenantID, next, src.newRecord())
 	defer clear(verified)
 
 	if err != nil || !bytes.Equal(plain, verified) {
@@ -228,7 +322,23 @@ func (m *migration) process(ctx context.Context, src source, row record) error {
 }
 
 func (m *migration) replace(ctx context.Context, src source, row record, next []byte) error {
-	args := pgx.StrictNamedArgs{"id": row.ID, "sub": row.Sub, "old": row.Data, "new": next}
+	args := pgx.StrictNamedArgs{
+		"id":        row.ID,
+		"old":       row.Data,
+		"new":       next,
+		"tenant_id": row.TenantID,
+	}
+	if src.ownerType != coredata.CertificateEntityType {
+		args["organization_id"] = row.OrganizationID
+	}
+
+	if src.indirectOwner {
+		args["owner_id"] = row.OwnerID
+	}
+
+	if src.compositeKey {
+		args["sub"] = row.Sub
+	}
 
 	var updated bool
 

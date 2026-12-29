@@ -31,6 +31,13 @@ import (
 	"go.probo.inc/probo/pkg/gid"
 )
 
+// AsanaWebhookSecret is shared by pending handshakes and persisted connector settings.
+type AsanaWebhookSecret struct {
+	HookSecret []byte `cbor:"hook_secret"`
+}
+
+func (s *AsanaWebhookSecret) secretBytes() *[]byte { return &s.HookSecret }
+
 // AsanaWebhookHandshake holds the hook secret Asana sends while a webhook
 // is being created. The ciphertext is replaced onto the connector once Asana
 // returns the webhook gid.

@@ -30,7 +30,6 @@ import (
 	"go.gearno.de/kit/pg"
 	"go.probo.inc/probo/pkg/connectorprotocol"
 	"go.probo.inc/probo/pkg/coredata"
-	"go.probo.inc/probo/pkg/crypto/cipher"
 	"go.probo.inc/probo/pkg/gid"
 	"go.probo.inc/probo/pkg/page"
 	client "go.probo.inc/probo/pkg/task/sync/asana/client"
@@ -120,7 +119,7 @@ func (s *Service) asanaAccountsFromConnectors(
 	var lastErr error
 
 	for _, connector := range connectors {
-		if err := connector.DecryptConnection(ctx, s.encryptionKey); err != nil {
+		if err := connector.DecryptConnection(ctx, scope, s.encryptionKey); err != nil {
 			return nil, fmt.Errorf("cannot decrypt Asana connector: %w", err)
 		}
 
@@ -243,16 +242,18 @@ func (s *Service) asanaAccountForProject(
 	return asanaAccount{}, client.ProjectSetup{}, ErrAsanaProjectNotFound
 }
 
-func (s *Service) openAsanaSecret(ctx context.Context, sealed string) (string, error) {
+func (s *Service) openAsanaSecret(ctx context.Context, tenantID gid.TenantID, sealed string) (string, error) {
 	raw, err := base64.StdEncoding.DecodeString(sealed)
 	if err != nil {
 		return "", fmt.Errorf("cannot decode Asana webhook secret: %w", err)
 	}
 
-	plain, err := s.encryptionKey.Decrypt(ctx, cipher.FieldAsanaWebhookSecret, raw)
+	plain, err := coredata.DecryptSecret(ctx, s.encryptionKey, tenantID, raw, &coredata.AsanaWebhookSecret{})
 	if err != nil {
 		return "", fmt.Errorf("cannot decrypt Asana webhook secret: %w", err)
 	}
+
+	defer clear(plain)
 
 	return string(plain), nil
 }

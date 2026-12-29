@@ -34,33 +34,45 @@ import (
 
 const SlackbotInteractiveCommandDefaultMaxAttempts = 5
 
-// SlackbotInteractiveCommand is the Slack interactive-command inbox.
-// OrganizationID is optional until the worker decrypts and resolves the payload.
+type SlackInteractivePayload struct {
+	Payload []byte `cbor:"payload"`
+}
+
+func (s *SlackInteractivePayload) secretBytes() *[]byte { return &s.Payload }
+
+// SlackbotInteractiveCommand stores the workspace owner at intake. Older rows
+// without a persisted owner must remain untouched, even after a reinstall.
 type SlackbotInteractiveCommand struct {
-	ID                   gid.GID    `db:"id"`
-	OrganizationID       *gid.GID   `db:"organization_id"`
-	RequestDigest        []byte     `db:"request_digest"`
-	EncryptedPayload     []byte     `db:"encrypted_payload"`
-	ProcessingOwnerToken *string    `db:"processing_owner_token"`
-	ProcessingStartedAt  *time.Time `db:"processing_started_at"`
-	ProcessedAt          *time.Time `db:"processed_at"`
-	AttemptCount         int        `db:"attempt_count"`
-	MaxAttempts          int        `db:"max_attempts"`
-	NextAttemptAt        *time.Time `db:"next_attempt_at"`
-	LastError            *string    `db:"last_error"`
-	DeadLetteredAt       *time.Time `db:"dead_lettered_at"`
-	CreatedAt            time.Time  `db:"created_at"`
-	UpdatedAt            time.Time  `db:"updated_at"`
+	ID                   gid.GID       `db:"id"`
+	TenantID             *gid.TenantID `db:"tenant_id"`
+	OrganizationID       *gid.GID      `db:"organization_id"`
+	RequestDigest        []byte        `db:"request_digest"`
+	EncryptedPayload     []byte        `db:"encrypted_payload"`
+	ProcessingOwnerToken *string       `db:"processing_owner_token"`
+	ProcessingStartedAt  *time.Time    `db:"processing_started_at"`
+	ProcessedAt          *time.Time    `db:"processed_at"`
+	AttemptCount         int           `db:"attempt_count"`
+	MaxAttempts          int           `db:"max_attempts"`
+	NextAttemptAt        *time.Time    `db:"next_attempt_at"`
+	LastError            *string       `db:"last_error"`
+	DeadLetteredAt       *time.Time    `db:"dead_lettered_at"`
+	CreatedAt            time.Time     `db:"created_at"`
+	UpdatedAt            time.Time     `db:"updated_at"`
 }
 
 func NewSlackbotInteractiveCommand(
+	scope Scoper,
+	organizationID gid.GID,
 	requestDigest []byte,
 	encryptedPayload []byte,
 ) *SlackbotInteractiveCommand {
 	now := time.Now()
+	tenantID := scope.GetTenantID()
 
 	return &SlackbotInteractiveCommand{
-		ID:               gid.New(gid.NilTenant, SlackbotInteractiveCommandEntityType),
+		ID:               gid.New(tenantID, SlackbotInteractiveCommandEntityType),
+		TenantID:         &tenantID,
+		OrganizationID:   &organizationID,
 		RequestDigest:    requestDigest,
 		EncryptedPayload: encryptedPayload,
 		MaxAttempts:      SlackbotInteractiveCommandDefaultMaxAttempts,
@@ -69,7 +81,33 @@ func NewSlackbotInteractiveCommand(
 	}
 }
 
+// PayloadTenant checks the persisted scope before decryption. Legacy workers
+// filled in both owner columns after dispatch but left the original GID intact.
+func (c *SlackbotInteractiveCommand) PayloadTenant() (gid.TenantID, error) {
+	if c.TenantID == nil || !c.TenantID.IsValid() || c.OrganizationID == nil {
+		return gid.NilTenant, errors.New("missing Slack interactive command owner")
+	}
+
+	if c.ID.EntityType() != SlackbotInteractiveCommandEntityType ||
+		c.OrganizationID.EntityType() != OrganizationEntityType ||
+		c.OrganizationID.TenantID() != *c.TenantID ||
+		(c.ID.TenantID() != gid.NilTenant && c.ID.TenantID() != *c.TenantID) {
+		return gid.NilTenant, errors.New("invalid Slack interactive command owner")
+	}
+
+	return *c.TenantID, nil
+}
+
 func (c *SlackbotInteractiveCommand) Insert(ctx context.Context, conn pg.Querier) (bool, error) {
+	tenantID, err := c.PayloadTenant()
+	if err != nil {
+		return false, err
+	}
+
+	if c.ID.TenantID() != tenantID {
+		return false, errors.New("new Slack interactive command requires a scoped ID")
+	}
+
 	q := `
 INSERT INTO slackbot_interactive_commands (
 	id, tenant_id, organization_id, request_digest, encrypted_payload,
@@ -77,7 +115,7 @@ INSERT INTO slackbot_interactive_commands (
 	max_attempts, next_attempt_at, last_error, dead_lettered_at, created_at,
 	updated_at
 ) VALUES (
-	@id, NULL, NULL, @request_digest, @encrypted_payload,
+	@id, @tenant_id, @organization_id, @request_digest, @encrypted_payload,
 	@processing_owner_token, @processing_started_at, @processed_at, @attempt_count, @max_attempts,
 	@next_attempt_at, @last_error, @dead_lettered_at, @created_at, @updated_at
 )
@@ -89,6 +127,8 @@ ON CONFLICT (request_digest) DO NOTHING
 		q,
 		pgx.StrictNamedArgs{
 			"id":                     c.ID,
+			"tenant_id":              tenantID,
+			"organization_id":        c.OrganizationID,
 			"request_digest":         c.RequestDigest,
 			"encrypted_payload":      c.EncryptedPayload,
 			"processing_owner_token": c.ProcessingOwnerToken,
@@ -115,6 +155,40 @@ func (c *SlackbotInteractiveCommand) ResetDeadLetteredByRequestDigest(
 	conn pg.Querier,
 	now time.Time,
 ) (bool, error) {
+	if c.TenantID == nil || c.OrganizationID == nil {
+		return false, nil
+	}
+
+	// A digest is unique across installations. Only inspect the ID of a
+	// matching owner's dead letter; never load another tenant's ciphertext.
+	existing := *c
+	args := pgx.StrictNamedArgs{
+		"tenant_id":       c.TenantID,
+		"organization_id": c.OrganizationID,
+		"request_digest":  c.RequestDigest,
+	}
+
+	err := conn.QueryRow(
+		ctx,
+		`SELECT id FROM slackbot_interactive_commands
+		 WHERE request_digest = @request_digest
+		   AND tenant_id = @tenant_id
+		   AND organization_id = @organization_id
+		   AND dead_lettered_at IS NOT NULL`,
+		args,
+	).Scan(&existing.ID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("cannot load dead-lettered Slackbot interactive command: %w", err)
+	}
+
+	if _, err := existing.PayloadTenant(); err != nil {
+		return false, nil
+	}
+
 	q := `
 UPDATE slackbot_interactive_commands
 SET
@@ -127,17 +201,16 @@ SET
 	last_error = NULL,
 	updated_at = @now
 WHERE request_digest = @request_digest
+	AND id = @id
+	AND tenant_id = @tenant_id
+	AND organization_id = @organization_id
 	AND dead_lettered_at IS NOT NULL
 `
 
-	result, err := conn.Exec(
-		ctx,
-		q,
-		pgx.StrictNamedArgs{
-			"request_digest": c.RequestDigest,
-			"now":            now,
-		},
-	)
+	args["id"] = existing.ID
+	args["now"] = now
+
+	result, err := conn.Exec(ctx, q, args)
 	if err != nil {
 		return false, fmt.Errorf("cannot reset dead-lettered Slackbot interactive command: %w", err)
 	}
@@ -153,6 +226,7 @@ func (c *SlackbotInteractiveCommand) LoadByRequestDigest(
 	q := `
 SELECT
 	id,
+	tenant_id,
 	organization_id,
 	request_digest,
 	encrypted_payload,
@@ -188,6 +262,7 @@ WITH candidate AS (
 	SELECT id
 	FROM slackbot_interactive_commands
 	WHERE processed_at IS NULL
+		AND slackbot_encryption_owner_valid(tenant_id, organization_id, id)
 		AND processing_started_at IS NULL
 		AND processing_owner_token IS NULL
 		AND dead_lettered_at IS NULL
@@ -206,7 +281,7 @@ SET
 FROM candidate
 WHERE command.id = candidate.id
 RETURNING
-	command.id, command.organization_id, command.request_digest,
+	command.id, command.tenant_id, command.organization_id, command.request_digest,
 	command.encrypted_payload, command.processing_owner_token,
 	command.processing_started_at, command.processed_at, command.attempt_count,
 	command.max_attempts, command.next_attempt_at, command.last_error,
@@ -228,13 +303,6 @@ func (c *SlackbotInteractiveCommand) UpdateProcessingState(
 	ctx context.Context,
 	conn pg.Querier,
 ) error {
-	var tenantID *gid.TenantID
-
-	if c.OrganizationID != nil {
-		value := c.OrganizationID.TenantID()
-		tenantID = &value
-	}
-
 	if c.ProcessingOwnerToken == nil || *c.ProcessingOwnerToken == "" {
 		panic("Slackbot interactive command processing update requires an owner token")
 	}
@@ -242,8 +310,6 @@ func (c *SlackbotInteractiveCommand) UpdateProcessingState(
 	q := `
 UPDATE slackbot_interactive_commands
 SET
-	tenant_id = @tenant_id,
-	organization_id = @organization_id,
 	processing_owner_token = NULL,
 	processing_started_at = @processing_started_at,
 	processed_at = @processed_at,
@@ -252,6 +318,8 @@ SET
 	dead_lettered_at = @dead_lettered_at,
 	updated_at = @updated_at
 WHERE id = @id
+	AND tenant_id = @tenant_id
+	AND organization_id = @organization_id
 	AND processing_owner_token = @processing_owner_token
 `
 
@@ -260,7 +328,7 @@ WHERE id = @id
 		q,
 		pgx.StrictNamedArgs{
 			"id":                     c.ID,
-			"tenant_id":              tenantID,
+			"tenant_id":              c.TenantID,
 			"organization_id":        c.OrganizationID,
 			"processing_owner_token": c.ProcessingOwnerToken,
 			"processing_started_at":  c.ProcessingStartedAt,
@@ -304,6 +372,7 @@ SET
 	last_error = @stale_error,
 	updated_at = @now
 WHERE processed_at IS NULL
+	AND slackbot_encryption_owner_valid(tenant_id, organization_id, id)
 	AND processing_started_at IS NOT NULL
 	AND processing_started_at < @stale_threshold
 `
@@ -335,12 +404,14 @@ WITH doomed AS (
 	SELECT id
 	FROM slackbot_interactive_commands
 	WHERE processed_at IS NOT NULL
+		AND slackbot_encryption_owner_valid(tenant_id, organization_id, id)
 		AND processed_at < @before
 	ORDER BY processed_at ASC, id ASC
 	LIMIT @limit
 )
 DELETE FROM slackbot_interactive_commands
 WHERE id IN (SELECT id FROM doomed)
+	AND slackbot_encryption_owner_valid(tenant_id, organization_id, id)
 `
 
 	result, err := conn.Exec(
@@ -369,12 +440,14 @@ WITH doomed AS (
 	SELECT id
 	FROM slackbot_interactive_commands
 	WHERE dead_lettered_at IS NOT NULL
+		AND slackbot_encryption_owner_valid(tenant_id, organization_id, id)
 		AND dead_lettered_at < @before
 	ORDER BY dead_lettered_at ASC, id ASC
 	LIMIT @limit
 )
 DELETE FROM slackbot_interactive_commands
 WHERE id IN (SELECT id FROM doomed)
+	AND slackbot_encryption_owner_valid(tenant_id, organization_id, id)
 `
 
 	result, err := conn.Exec(

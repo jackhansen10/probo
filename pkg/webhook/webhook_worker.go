@@ -210,7 +210,7 @@ func (h *webhookHandler) Claim(ctx context.Context) (webhookTask, error) {
 				return fmt.Errorf("cannot load webhook data: %w", err)
 			}
 
-			if err := task.subscription.LoadByID(ctx, tx, scope, task.event.WebhookSubscriptionID); err != nil {
+			if err := task.subscription.LoadForEvent(ctx, tx, scope, &task.event); err != nil {
 				return fmt.Errorf("cannot load webhook subscription: %w", err)
 			}
 
@@ -366,11 +366,7 @@ func (h *webhookHandler) deliver(
 	ctx context.Context,
 	task *webhookTask,
 ) (json.RawMessage, *webhookDeliveryError) {
-	signingSecret, err := h.getSigningSecret(
-		ctx,
-		task.subscription.ID.String(),
-		task.subscription.EncryptedSigningSecret,
-	)
+	signingSecret, err := h.getSigningSecret(ctx, task)
 	if err != nil {
 		return nil, &webhookDeliveryError{
 			message:   "cannot decrypt webhook signing secret",
@@ -430,28 +426,36 @@ func (h *webhookHandler) refreshSecretCache() {
 	h.cacheCreatedAt = h.now()
 }
 
-func (h *webhookHandler) getSigningSecret(
-	ctx context.Context,
-	webhookSubscriptionID string,
-	encryptedSigningSecret []byte,
-) (string, error) {
-	if cached, ok := h.cache.Load(webhookSubscriptionID); ok {
+func (h *webhookHandler) getSigningSecret(ctx context.Context, task *webhookTask) (string, error) {
+	sub := &task.subscription
+	if task.event.WebhookSubscriptionID != sub.ID || task.event.WebhookDataID != task.webhookData.ID ||
+		task.webhookData.OrganizationID != sub.OrganizationID {
+		return "", fmt.Errorf("inconsistent webhook delivery ownership")
+	}
+
+	// Claim checked the event's persisted tenant. Verify it against every
+	// owner before consulting the cache, even for legacy ciphertext.
+	scope := coredata.NewScopeFromObjectID(task.event.ID)
+	if _, err := coredata.EncryptionTenant(scope, task.webhookData.ID, sub.ID, sub.OrganizationID); err != nil {
+		return "", err
+	}
+
+	if cached, ok := h.cache.Load(sub.ID); ok {
 		entry := cached.(*cachedSecret)
-		if bytes.Equal(entry.encryptedSecret, encryptedSigningSecret) {
+		if bytes.Equal(entry.encryptedSecret, sub.EncryptedSigningSecret) {
 			return entry.plaintext, nil
 		}
 	}
 
-	plaintext, err := h.encryptionKey.Decrypt(ctx, cipher.FieldWebhookSigningSecret, encryptedSigningSecret)
+	signingSecret, err := sub.DecryptSigningSecret(ctx, scope, h.encryptionKey)
 	if err != nil {
-		return "", fmt.Errorf("cannot decrypt signing secret: %w", err)
+		return "", err
 	}
 
-	signingSecret := string(plaintext)
 	h.cache.Store(
-		webhookSubscriptionID,
+		sub.ID,
 		&cachedSecret{
-			encryptedSecret: encryptedSigningSecret,
+			encryptedSecret: bytes.Clone(sub.EncryptedSigningSecret),
 			plaintext:       signingSecret,
 		},
 	)
