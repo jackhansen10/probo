@@ -122,6 +122,7 @@ SET settings = jsonb_set(settings, ARRAY['webhooks', @sub::text, 'secret'], @new
 WHERE id = @id AND provider = 'ASANA'
     AND settings #> ARRAY['webhooks', @sub::text, 'secret'] = @old::jsonb`,
 	},
+	column("audit_program_calendar_feeds", "token_hash", "", "encrypted_token", cipher.FieldAuditProgramCalendarFeedToken, false),
 }
 
 func (m *migration) page(ctx context.Context, src source) (bool, error) {

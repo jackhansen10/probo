@@ -23821,11 +23821,11 @@ tools:
       $ref: "#/components/schemas/PlanAuditProgramNextAuditOutput"
   - name: exportAuditProgramCalendar
     title: Export Audit Program Calendar
-    description: Export an audit program schedule as an RFC 5545 iCalendar (.ics) file
+    description: Export an audit program schedule as an RFC 5545 iCalendar (.ics) file and issue a new private subscription URL
     hints:
-      readonly: true
+      readonly: false
       destructive: false
-      idempotent: true
+      idempotent: false
       openWorld: false
     inputSchema:
       $ref: "#/components/schemas/ExportAuditProgramCalendarInput"

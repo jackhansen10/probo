@@ -32,12 +32,11 @@ import (
 )
 
 const exportCalendarMutation = `
-mutation AuditProgramExportCalendar($input: ExportAuditProgramCalendarInput!) {
+mutation AuditProgramExportCalendar($input: ExportAuditProgramCalendarInput!, $url: Boolean!) {
   exportAuditProgramCalendar(input: $input) {
-    data
-    filename
-    feedUrl
-    webcalUrl
+    data @skip(if: $url)
+    filename @skip(if: $url)
+    webcalUrl @include(if: $url)
   }
 }
 `
@@ -46,7 +45,6 @@ type exportCalendarResponse struct {
 	ExportAuditProgramCalendar struct {
 		Data      string `json:"data"`
 		Filename  string `json:"filename"`
-		FeedURL   string `json:"feedUrl"`
 		WebcalURL string `json:"webcalUrl"`
 	} `json:"exportAuditProgramCalendar"`
 }
@@ -81,6 +79,7 @@ func NewCmdExportCalendar(f *cmdutil.Factory) *cobra.Command {
 					"input": map[string]any{
 						"auditProgramId": args[0],
 					},
+					"url": flagURL,
 				},
 			)
 			if err != nil {

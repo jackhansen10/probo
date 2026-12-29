@@ -23,12 +23,9 @@ package probod
 import (
 	"context"
 	"crypto"
-	"crypto/hmac"
 	"crypto/rsa"
-	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -337,10 +334,10 @@ func (impl *Implm) Run(
 		return fmt.Errorf("cannot get pepper bytes: %w", err)
 	}
 
-	feedKey, err := calendarFeedKey(impl.cfg.Auth)
+	_, err = impl.cfg.Auth.GetCookieSecretBytes()
 	if err != nil {
 		rootSpan.RecordError(err)
-		return fmt.Errorf("cannot derive calendar feed key: %w", err)
+		return fmt.Errorf("cannot get cookie secret bytes: %w", err)
 	}
 
 	if err := impl.cfg.Auth.Cookie.Validate(); err != nil {
@@ -875,7 +872,6 @@ func (impl *Implm) Run(
 	proboService, err := probo.NewService(
 		ctx,
 		encryptionKey,
-		feedKey,
 		pgClient,
 		s3Client,
 		impl.cfg.AWS.Bucket,
@@ -2665,21 +2661,6 @@ func listenCollaboration(
 		case <-timer.C:
 		}
 	}
-}
-
-// Calendar links must survive encryption key rotation. Give them a dedicated
-// key without passing the cookie secret to the application service.
-func calendarFeedKey(auth AuthConfig) (string, error) {
-	secret, err := auth.GetCookieSecretBytes()
-	if err != nil {
-		return "", fmt.Errorf("cannot get cookie secret bytes: %w", err)
-	}
-	defer clear(secret)
-
-	mac := hmac.New(sha256.New, secret)
-	mac.Write([]byte("probo/audit-program/calendar-feed/v1"))
-
-	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
 }
 
 func authSecureCookieConfig(c CookieConfig, maxAgeSeconds int) (securecookie.Config, error) {

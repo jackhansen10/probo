@@ -25,13 +25,14 @@ package cipher
 type FieldID string
 
 const (
-	FieldConnectorConnection     FieldID = "connector.connection"
-	FieldCertificatePrivateKey   FieldID = "certificate.private_key"
-	FieldWebhookSigningSecret    FieldID = "webhook.signing_secret"
-	FieldSlackAccessToken        FieldID = "slack.installation.access_token"
-	FieldSlackRefreshToken       FieldID = "slack.installation.refresh_token"
-	FieldSlackBindResponseURL    FieldID = "slack.bind.response_url"
-	FieldSlackInteractivePayload FieldID = "slack.interactive_command.payload"
+	FieldConnectorConnection           FieldID = "connector.connection"
+	FieldCertificatePrivateKey         FieldID = "certificate.private_key"
+	FieldWebhookSigningSecret          FieldID = "webhook.signing_secret"
+	FieldSlackAccessToken              FieldID = "slack.installation.access_token"
+	FieldSlackRefreshToken             FieldID = "slack.installation.refresh_token"
+	FieldSlackBindResponseURL          FieldID = "slack.bind.response_url"
+	FieldSlackInteractivePayload       FieldID = "slack.interactive_command.payload"
+	FieldAuditProgramCalendarFeedToken FieldID = "audit_program.calendar_feed.token"
 
 	// Asana copies the handshake ciphertext into connector settings.
 	FieldAsanaWebhookSecret FieldID = "asana.webhook.secret"

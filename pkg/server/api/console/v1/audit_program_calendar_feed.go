@@ -28,7 +28,6 @@ import (
 	"go.gearno.de/kit/log"
 	"go.probo.inc/probo/pkg/coredata"
 	"go.probo.inc/probo/pkg/probo"
-	"go.probo.inc/probo/pkg/statelesstoken"
 )
 
 func handleAuditProgramCalendarFeed(
@@ -46,12 +45,12 @@ func handleAuditProgramCalendarFeed(
 
 		ics, filename, err := proboSvc.AuditPrograms.ExportCalendarICSByToken(ctx, token)
 		if err != nil {
-			if _, ok := errors.AsType[*statelesstoken.ErrInvalidToken](err); ok {
+			if errors.Is(err, probo.ErrInvalidCalendarFeedToken) {
 				http.Error(w, "invalid token", http.StatusUnauthorized)
 				return
 			}
 
-			if _, ok := errors.AsType[*statelesstoken.ErrExpiredToken](err); ok {
+			if errors.Is(err, probo.ErrExpiredCalendarFeedToken) {
 				http.Error(w, "expired token", http.StatusUnauthorized)
 				return
 			}

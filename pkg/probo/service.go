@@ -80,7 +80,6 @@ type (
 		s3                              *s3.Client
 		bucket                          string
 		encryptionKey                   cipher.Backend
-		calendarFeedKey                 string
 		baseURL                         string
 		llmClient                       *llm.Client
 		llmConfig                       LLMConfig
@@ -127,7 +126,6 @@ type (
 func NewService(
 	ctx context.Context,
 	encryptionKey cipher.Backend,
-	calendarFeedKey string,
 	pgClient *pg.Client,
 	s3Client *s3.Client,
 	bucket string,
@@ -148,10 +146,6 @@ func NewService(
 		return nil, fmt.Errorf("bucket is required")
 	}
 
-	if calendarFeedKey == "" {
-		return nil, fmt.Errorf("calendar feed signing key is required")
-	}
-
 	iamService.Authorizer.RegisterPolicySet(ProboPolicySet())
 
 	svc := &Service{
@@ -159,7 +153,6 @@ func NewService(
 		s3:                s3Client,
 		bucket:            bucket,
 		encryptionKey:     encryptionKey,
-		calendarFeedKey:   calendarFeedKey,
 		baseURL:           baseURL,
 		llmClient:         llmClient,
 		llmConfig:         llmConfig,

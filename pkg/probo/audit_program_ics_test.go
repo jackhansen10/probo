@@ -21,31 +21,137 @@
 package probo
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.gearno.de/kit/pg"
+	"go.probo.inc/probo/internal/test"
 	"go.probo.inc/probo/pkg/baseurl"
 	"go.probo.inc/probo/pkg/coredata"
+	"go.probo.inc/probo/pkg/crypto/cipher"
 	"go.probo.inc/probo/pkg/gid"
-	"go.probo.inc/probo/pkg/statelesstoken"
 )
 
-func TestExportCalendarICSByToken_RejectsDifferentSigner(t *testing.T) {
+func TestExportCalendarICSByToken_EncryptedCredential(t *testing.T) {
 	t.Parallel()
 
-	data := auditProgramCalendarFeedTokenData{AuditProgramID: gid.New(gid.NewTenantID(), coredata.AuditProgramEntityType)}
-	token, err := statelesstoken.NewToken(strings.Repeat("a", 64), auditProgramCalendarFeedTokenType, auditProgramCalendarFeedTokenTTL, data)
+	ctx := t.Context()
+	db := test.PGClient(t)
+	ring, err := cipher.NewKeyring(map[string]cipher.Backend{"local": cipher.EncryptionKey{1}}, "local")
 	require.NoError(t, err)
 
-	s := AuditProgramService{svc: &Service{calendarFeedKey: strings.Repeat("b", 64)}}
-	_, _, err = s.ExportCalendarICSByToken(t.Context(), token)
+	s := AuditProgramService{svc: &Service{pg: db, encryptionKey: ring, baseURL: "https://console.example.com"}}
+	tenant := gid.NewTenantID()
+	scope := coredata.NewScope(tenant, gid.Nil)
+	now := time.Now()
+	org := coredata.Organization{
+		ID:        gid.New(tenant, coredata.OrganizationEntityType),
+		TenantID:  tenant,
+		Name:      "Feed test",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	framework := coredata.Framework{
+		ID:             gid.New(tenant, coredata.FrameworkEntityType),
+		OrganizationID: org.ID,
+		ReferenceID:    "feed",
+		Name:           "Framework",
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	program := coredata.AuditProgram{
+		ID:             gid.New(tenant, coredata.AuditProgramEntityType),
+		OrganizationID: org.ID,
+		FrameworkID:    framework.ID,
+		Name:           "First",
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	other := program
+	other.ID = gid.New(tenant, coredata.AuditProgramEntityType)
+	other.Name = "Second"
 
-	var invalid *statelesstoken.ErrInvalidToken
+	require.NoError(t, db.WithTx(ctx, func(ctx context.Context, tx pg.Tx) error {
+		if err := org.Insert(ctx, tx); err != nil {
+			return err
+		}
 
-	assert.ErrorAs(t, err, &invalid)
+		if err := framework.Insert(ctx, tx, scope); err != nil {
+			return err
+		}
+
+		if err := program.Insert(ctx, tx, scope); err != nil {
+			return err
+		}
+
+		return other.Insert(ctx, tx, scope)
+	}))
+	t.Cleanup(func() {
+		assert.NoError(t, db.WithTx(context.Background(), func(ctx context.Context, tx pg.Tx) error {
+			return org.Delete(ctx, tx, org.ID)
+		}))
+	})
+
+	export, err := s.ExportCalendar(ctx, scope, program.ID)
+	require.NoError(t, err)
+	feed, err := url.Parse(export.FeedURL)
+	require.NoError(t, err)
+
+	token := feed.Query().Get("token")
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(token)
+	require.NoError(t, err)
+	require.Len(t, raw, 32)
+
+	digest := sha256.Sum256(raw)
+
+	var (
+		sealed           []byte
+		created, expires time.Time
+	)
+
+	require.NoError(t, db.WithConn(ctx, func(ctx context.Context, conn pg.Querier) error {
+		return conn.QueryRow(ctx, `SELECT encrypted_token, created_at, expires_at FROM audit_program_calendar_feeds
+			WHERE token_hash = $1 AND audit_program_id = $2`, hex.EncodeToString(digest[:]), program.ID).
+			Scan(&sealed, &created, &expires)
+	}))
+	assert.Equal(t, 5*365*24*time.Hour, expires.Sub(created))
+	require.True(t, ring.IsCurrent(sealed))
+	plain, err := ring.Decrypt(ctx, "audit_program.calendar_feed.token", sealed)
+	require.NoError(t, err)
+	assert.True(t, bytes.HasPrefix(plain, raw))
+
+	_, filename, err := s.ExportCalendarICSByToken(ctx, token)
+	require.NoError(t, err)
+	assert.Equal(t, export.Filename, filename)
+
+	// Changing only the lookup row cannot extend access or switch programs.
+	for _, change := range []struct {
+		programID gid.GID
+		expiresAt time.Time
+	}{
+		{program.ID, expires.Add(time.Hour)},
+		{other.ID, expires},
+	} {
+		require.NoError(t, db.WithTx(ctx, func(ctx context.Context, tx pg.Tx) error {
+			_, err := tx.Exec(ctx, `UPDATE audit_program_calendar_feeds
+				SET audit_program_id = $1, expires_at = $2 WHERE token_hash = $3`,
+				change.programID, change.expiresAt, hex.EncodeToString(digest[:]))
+
+			return err
+		}))
+
+		_, _, err = s.ExportCalendarICSByToken(ctx, token)
+		require.ErrorIs(t, err, ErrInvalidCalendarFeedToken)
+	}
 }
 
 func TestBuildAuditProgramICS(t *testing.T) {
@@ -186,9 +292,9 @@ func TestFormatAuditProgramCalendarFeedURLs(t *testing.T) {
 	baseURL, err := baseurl.Parse("https://console.getprobo.com")
 	require.NoError(t, err)
 
-	feedURL, webcalURL, err := FormatAuditProgramCalendarFeedURLs(baseURL, "tok.sig")
+	feedURL, webcalURL, err := FormatAuditProgramCalendarFeedURLs(baseURL, "token")
 	require.NoError(t, err)
 
-	assert.Equal(t, "https://console.getprobo.com/api/console/v1/audit-programs/calendar.ics?token=tok.sig", feedURL)
-	assert.Equal(t, "webcal://console.getprobo.com/api/console/v1/audit-programs/calendar.ics?token=tok.sig", webcalURL)
+	assert.Equal(t, "https://console.getprobo.com/api/console/v1/audit-programs/calendar.ics?token=token", feedURL)
+	assert.Equal(t, "webcal://console.getprobo.com/api/console/v1/audit-programs/calendar.ics?token=token", webcalURL)
 }

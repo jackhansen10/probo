@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/99designs/gqlgen/graphql"
 	"github.com/vikstrous/dataloadgen"
 	"go.gearno.de/kit/log"
 	"go.probo.inc/probo/pkg/coredata"
@@ -273,7 +274,16 @@ func (r *mutationResolver) ExportAuditProgramCalendar(ctx context.Context, input
 		return nil, err
 	}
 
-	exported, err := r.probo.AuditPrograms.ExportCalendar(ctx, scope, input.AuditProgramID)
+	// A file-only export must not issue a persistent subscription credential.
+	var exported *probo.AuditProgramCalendarExport
+
+	if graphql.AnyFieldRequested(ctx, "feedUrl", "webcalUrl") {
+		exported, err = r.probo.AuditPrograms.ExportCalendar(ctx, scope, input.AuditProgramID)
+	} else {
+		exported = &probo.AuditProgramCalendarExport{}
+		exported.ICS, exported.Filename, err = r.probo.AuditPrograms.ExportCalendarICS(ctx, scope, input.AuditProgramID)
+	}
+
 	if err != nil {
 		if errors.Is(err, coredata.ErrResourceNotFound) {
 			return nil, gqlx.NotFoundf(ctx, "audit program %q not found", input.AuditProgramID)

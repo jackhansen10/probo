@@ -18,9 +18,11 @@ Rehearse the rollout on an isolated restore. Check for a restored migration
 request **before starting any replicas**: a matching writer would resume it.
 
 `probod` applies the [schema migration](../coredata/migrations/20261229T103804Z.sql)
-at startup. It creates an empty request table and deletes cached plaintext
-TLS keys, not encrypted certificates. The migration role must be able to
-create the table and clear the cache. The worker needs `SELECT` and `UPDATE`
+at startup. It creates the migration request and calendar feed tables and
+deletes cached plaintext TLS keys, not encrypted certificates. The migration
+role must be able to create the tables and index and clear the cache. The
+application needs `INSERT` and `SELECT` on `audit_program_calendar_feeds`.
+The worker needs `SELECT` and `UPDATE`
 on `encryption_migration` and the [encrypted sources](#worker-behavior), plus
 `SELECT` and `DELETE` on `cached_certificates`. Operators need `SELECT`,
 `INSERT (target)` and `DELETE` on `encryption_migration`. Collect worker logs
@@ -28,10 +30,23 @@ from every replica sharing the database.
 
 **Calendar subscriptions:** This upgrade invalidates old feed URLs, even
 if you keep the original encryption key. After all replicas have upgraded,
-use **Add to calendar** to replace any existing subscriptions. The daemon
-derives a separate signing key from the existing `PROBOD_AUTH_COOKIE_SECRET`
-(`probod.auth.cookie.secret`). Rotating that secret also invalidates links;
-changing application encryption keys no longer does.
+use **Add to calendar** to replace any existing subscriptions. Treat the full
+URL as a bearer credential: anyone with it can read that program's calendar.
+Keep query strings out of access logs.
+
+Each URL export issues an independent 32-byte random token shared by the
+HTTPS and `webcal` URLs. The database indexes its SHA-256 digest and stores
+the token, program ID and expiry together under the application encryption
+key. The token expires after 5 × 365 days. Re-exporting does not revoke
+earlier links. Deleting the program deletes its feeds. Plain `.ics` downloads
+that do not request URLs and subscription refreshes issue no credentials.
+For file-only GraphQL exports, select just `data` and `filename`. The MCP
+and n8n calendar exports return both URLs, so each call issues a token.
+
+Migrating the encrypted tokens preserves their URLs. For KMS-backed feeds,
+each issuance calls `Encrypt` and each live refresh calls `Decrypt`. No KMS
+signing key or cookie-derived secret is used. An older binary cannot serve
+these URLs after rollback.
 
 Keep the cookie secret private and identical across replicas and restarts.
 Mounted configurations that relied on the old built-in default must now
@@ -254,7 +269,8 @@ needs an additional empty page to advance.
 | 6 | `slackbot_interactive_commands.encrypted_payload` | `id` |
 | 7 | `asana_webhook_handshakes.secret_ciphertext` | `nonce` |
 | 8 | Asana `connectors.settings.webhooks.*.secret` | connector `id`, webhook key |
-| 9 | Legacy `cached_certificates` cleanup | delete by `domain`, up to eight per batch |
+| 9 | `audit_program_calendar_feeds.encrypted_token` | `token_hash` |
+| 10 | Legacy `cached_certificates` cleanup | delete by `domain`, up to eight per batch |
 
 ### Per-value state and retries
 
