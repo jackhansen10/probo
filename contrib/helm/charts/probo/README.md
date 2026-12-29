@@ -330,6 +330,12 @@ Use your PostgreSQL provider's backup solution (e.g., AWS RDS automated backups,
 helm upgrade probo . -f values-production.yaml
 ```
 
+**Audit program calendars:** The upgrade from signed URLs to stored feed
+tokens invalidates old subscriptions. Once all replicas are upgraded, users
+must use **Add to calendar** to replace those subscriptions. New tokens are
+encrypted with the application key. Keep the full URLs private and omit
+query strings from access logs.
+
 ## Uninstalling
 
 ```bash

@@ -19,10 +19,24 @@
 // SOFTWARE.
 
 import { useCallback } from "react";
+import { useTranslation } from "react-i18next";
+import { graphql } from "react-relay";
 
+import type { AddAuditProgramToCalendarButtonMutation } from "#/__generated__/core/AddAuditProgramToCalendarButtonMutation.graphql";
 import { AddToCalendarButton } from "#/components/AddToCalendarButton/AddToCalendarButton";
+import { useMutation } from "#/lib/relay/useMutation";
 
 import { useAuditProgramCalendarExport } from "../_lib/useAuditProgramCalendarExport";
+
+// Selecting the feed URLs issues a subscription credential.
+const fetchCalendarFeedMutation = graphql`
+  mutation AddAuditProgramToCalendarButtonMutation($input: ExportAuditProgramCalendarInput!) {
+    exportAuditProgramCalendar(input: $input) {
+      feedUrl
+      webcalUrl
+    }
+  }
+`;
 
 interface AddAuditProgramToCalendarButtonProps {
   auditProgramId: string;
@@ -31,17 +45,32 @@ interface AddAuditProgramToCalendarButtonProps {
 export function AddAuditProgramToCalendarButton({
   auditProgramId,
 }: AddAuditProgramToCalendarButtonProps) {
-  const { fetchCalendar, isExporting } = useAuditProgramCalendarExport();
+  const { t } = useTranslation("organizations/audits/programs");
+  const { exportCalendar, isExporting } = useAuditProgramCalendarExport();
+  const [fetchCalendarFeed, isFetchingFeed] = useMutation<AddAuditProgramToCalendarButtonMutation>(
+    fetchCalendarFeedMutation,
+  );
 
-  const handleFetchCalendar = useCallback(
-    () => fetchCalendar(auditProgramId),
-    [fetchCalendar, auditProgramId],
+  const handleFetchFeed = useCallback(async () => {
+    const response = await fetchCalendarFeed({
+      variables: { input: { auditProgramId } },
+    }, {
+      errorToast: t("auditPrograms.errors.exportCalendar"),
+    });
+
+    return response.exportAuditProgramCalendar;
+  }, [fetchCalendarFeed, auditProgramId, t]);
+
+  const handleDownload = useCallback(
+    () => exportCalendar(auditProgramId),
+    [exportCalendar, auditProgramId],
   );
 
   return (
     <AddToCalendarButton
-      onFetchCalendar={handleFetchCalendar}
-      disabled={isExporting}
+      onFetchFeed={handleFetchFeed}
+      onDownload={handleDownload}
+      disabled={isExporting || isFetchingFeed}
     />
   );
 }

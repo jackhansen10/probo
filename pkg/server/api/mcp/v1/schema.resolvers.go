@@ -13395,7 +13395,7 @@ func (r *Resolver) ExportAuditProgramCalendarTool(ctx context.Context, req *mcp.
 
 	exported, err := r.proboSvc.AuditPrograms.ExportCalendar(ctx, scope, input.ID)
 	if err != nil {
-		return nil, types.ExportAuditProgramCalendarOutput{}, fmt.Errorf("cannot export audit program calendar: %w", err)
+		return nil, types.ExportAuditProgramCalendarOutput{}, mcpx.MapError(ctx, r.logger, "cannot export audit program calendar", err)
 	}
 
 	return nil, types.ExportAuditProgramCalendarOutput{
