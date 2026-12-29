@@ -190,8 +190,23 @@ probo:
   # Public hostname where Probo will be accessible
   # This should match your ingress host
   baseUrl: probo.example.com
-  # REQUIRED: Generate with openssl rand -base64 32
+  # Legacy local configuration: one base64-encoded 32-byte key.
+  # Clear this when switching to named keys. See cmd/probod-bootstrap/README.md.
   encryptionKey: ""
+  encryption:
+    # Map of key names to descriptors, stored as JSON in the application Secret.
+    keys: {}
+    #   v1: {backend: local, key: "<existing base64-encoded 32-byte key>"}
+    #   v2: {backend: aws-kms, key: "<full KMS key ARN, not an alias>"}
+    # Alternatively, name a Secret containing encryption-keys.
+    existingSecret: ""
+    writeKey: ""
+    # Leave empty until all writers use writeKey, then set to the same name.
+    migrationTarget: ""
+    # Unlabelled local data defaults to v1 if v1 is local.
+    legacyKey: ""
+    # Only for unlabelled KMS data written by pre-release builds.
+    legacyKmsKey: ""
 
   service:
     port: 8080

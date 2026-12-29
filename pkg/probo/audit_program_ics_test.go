@@ -30,7 +30,23 @@ import (
 	"go.probo.inc/probo/pkg/baseurl"
 	"go.probo.inc/probo/pkg/coredata"
 	"go.probo.inc/probo/pkg/gid"
+	"go.probo.inc/probo/pkg/statelesstoken"
 )
+
+func TestExportCalendarICSByToken_RejectsDifferentSigner(t *testing.T) {
+	t.Parallel()
+
+	data := auditProgramCalendarFeedTokenData{AuditProgramID: gid.New(gid.NewTenantID(), coredata.AuditProgramEntityType)}
+	token, err := statelesstoken.NewToken(strings.Repeat("a", 64), auditProgramCalendarFeedTokenType, auditProgramCalendarFeedTokenTTL, data)
+	require.NoError(t, err)
+
+	s := AuditProgramService{svc: &Service{calendarFeedKey: strings.Repeat("b", 64)}}
+	_, _, err = s.ExportCalendarICSByToken(t.Context(), token)
+
+	var invalid *statelesstoken.ErrInvalidToken
+
+	assert.ErrorAs(t, err, &invalid)
+}
 
 func TestBuildAuditProgramICS(t *testing.T) {
 	t.Parallel()

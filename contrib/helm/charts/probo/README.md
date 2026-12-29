@@ -163,7 +163,7 @@ The following parameters **must** be configured:
 
 | Parameter | Description |
 |-----------|-------------|
-| `probo.encryptionKey` | Base64-encoded encryption key (32+ bytes) |
+| [Encryption settings](#encryption-backends) | Either `probo.encryptionKey` or named `probo.encryption` |
 | `probo.auth.cookieSecret` | Cookie signing secret (32+ bytes) |
 | `probo.auth.passwordPepper` | Password hashing pepper (32+ bytes) |
 | `probo.trustAuth.tokenSecret` | Trust token secret (32+ bytes) |
@@ -180,9 +180,69 @@ Identity or IRSA. In that mode, setting only one of the two keys fails at
 install time. Off AWS, set `seaweedfs.enabled=false`, set `s3.endpoint`, and
 set both keys; an empty pair is rejected when `s3.endpoint` is set.
 
+### Encryption Backends
+
+Keep `probo.encryptionKey` for a legacy local deployment. To use named keys,
+clear it and configure `probo.encryption` instead. Remove the obsolete
+`probo.encryptionBackend` and `probo.kmsKeyArn` values, including any carried
+over by `--reuse-values`. Do not supply encryption settings via `extraEnv`.
+
+Example reader preparation for an existing local database:
+
+```yaml
+probo:
+  encryptionKey: ""
+  encryption:
+    keys:
+      v1: {backend: local, key: "<original base64-encoded 32-byte key>"}
+      v2: {backend: aws-kms, key: "arn:aws:kms:eu-west-1:123456789012:key/12345678-1234-1234-1234-123456789012"}
+    writeKey: v1
+```
+
+Each name identifies one key permanently. Use a full KMS key ARN, not an
+alias. For unlabelled local data, `legacyKey` defaults to `v1` when `v1` is
+local. Set `legacyKmsKey` only for unlabelled KMS data from pre-release builds.
+For a new KMS-only database, omit `v1` and set `writeKey: v2`.
+
+The chart stores `keys` as a JSON object in the application Secret. To keep
+key material out of Helm values and release history, omit `keys` and set
+`probo.encryption.existingSecret` to a separate Secret in the same namespace.
+It must contain `encryption-keys` (the JSON object). Use a new
+Secret name or restart pods after changes: the chart checksum only tracks
+chart-managed secrets.
+
+#### Upgrading and rolling back
+
+Follow the [bootstrap guide](../../../../cmd/probod-bootstrap/README.md)
+for IAM permissions and migration checks. Each replica
+renders its own config in memory at `/run/probod/config.yml`, even when
+`/data` is a shared persistent volume.
+After the previous pods have drained, securely remove any obsolete
+`/data/probod/config.yml` from that volume; it may contain the old key.
+
+1. Upgrade all replicas to an image supporting named keys with the
+   original `probo.encryptionKey`. Existing calendar links must be
+   regenerated after this upgrade or a rotation of `probo.auth.cookieSecret`.
+2. Prepare all readers with both keys, `writeKey: v1` and no `migrationTarget`.
+   Keep the original local key under the name `v1`: upgraded replicas still
+   using `probo.encryptionKey` can read labelled `v1` writes; older binaries
+   cannot.
+3. Switch `writeKey` to `v2` everywhere, still without a target. Drain all old
+   writers, including workers, before continuing.
+4. Explicitly set `migrationTarget: v2` to enable bounded background backfill.
+   The target must match `writeKey`. Follow the
+   [retirement checks](../../../../cmd/probod-bootstrap/README.md#before-retiring-a-reader)
+   before removing `v1` and its legacy reference. A completed pass alone
+   does not prove readability. Retain keys needed to restore backups.
+5. To roll back, clear the target, ensure both keys are available everywhere,
+   switch writers to `v1`, drain `v2` writers, then set `migrationTarget: v1`.
+   Repeat the retirement checks before removing `v2`. Keep a named-key-capable
+   configuration while labelled data exists.
+
 ### Secret Format Quick Reference
 
-- `probo.encryptionKey`, `probo.auth.cookieSecret`,
+- `probo.encryptionKey`: base64-encoded 32-byte key.
+- `probo.auth.cookieSecret`,
   `probo.auth.passwordPepper`, `probo.trustAuth.tokenSecret`:
   base64-encoded 32-byte secrets (for example: `openssl rand -base64 32`)
 - `probo.oauth2.signingKey`: PEM-encoded private key (`--set-file` strongly

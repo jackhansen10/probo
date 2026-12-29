@@ -347,8 +347,17 @@ func generateConfig(opts configOptions) (string, error) {
 	}
 
 	env := map[string]string{
+		// Keep the local fixture independent of any inherited deployment settings.
+		"PROBOD_ENCRYPTION_KEY":              "thisisnotasecretAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		"PROBOD_ENCRYPTION_KEYS":             "",
+		"PROBOD_ENCRYPTION_WRITE_KEY":        "",
+		"PROBOD_ENCRYPTION_MIGRATION_TARGET": "",
+		"PROBOD_ENCRYPTION_LEGACY_KEY":       "",
+		"PROBOD_ENCRYPTION_LEGACY_KMS_KEY":   "",
+		"PROBOD_ENCRYPTION_BACKEND":          "",
+		"PROBOD_KMS_KEY_ARN":                 "",
+
 		// Required.
-		"PROBOD_ENCRYPTION_KEY":            "thisisnotasecretAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
 		"PROBOD_AUTH_COOKIE_SECRET":        "this-is-a-secure-secret-for-cookie-signing-at-least-32-bytes",
 		"PROBOD_AUTH_PASSWORD_PEPPER":      "this-is-a-secure-pepper-for-password-hashing-at-least-32-bytes",
 		"PROBOD_OAUTH2_SERVER_SIGNING_KEY": oauth2SigningKey,

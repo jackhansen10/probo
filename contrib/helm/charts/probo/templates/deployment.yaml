@@ -42,7 +42,7 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           env:
             - name: CONFIG_FILE
-              value: "/data/probod/config.yml"
+              value: "/run/probod/config.yml"
             # Observability - Metrics
             - name: PROBOD_METRICS_ADDR
               value: "0.0.0.0:{{ .Values.probo.metrics.port }}"
@@ -75,11 +75,35 @@ spec:
             # Application Configuration
             - name: PROBOD_BASE_URL
               value: {{ printf "https://%s" .Values.probo.baseUrl | quote }}
+            {{- $encryption := .Values.probo.encryption | default dict }}
+            {{- $appSecret := include "probo.fullname" . }}
+            {{- if .Values.probo.encryptionKey }}
             - name: PROBOD_ENCRYPTION_KEY
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "probo.fullname" . }}
+                  name: {{ $appSecret }}
                   key: encryption-key
+            {{- else }}
+            - name: PROBOD_ENCRYPTION_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $encryption.existingSecret | default $appSecret | quote }}
+                  key: encryption-keys
+            - name: PROBOD_ENCRYPTION_WRITE_KEY
+              value: {{ $encryption.writeKey | quote }}
+            {{- with $encryption.migrationTarget }}
+            - name: PROBOD_ENCRYPTION_MIGRATION_TARGET
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $encryption.legacyKey }}
+            - name: PROBOD_ENCRYPTION_LEGACY_KEY
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $encryption.legacyKmsKey }}
+            - name: PROBOD_ENCRYPTION_LEGACY_KMS_KEY
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
             - name: PROBOD_CHROME_DP_ADDR
               value: {{ include "probo.chrome.addr" . | quote }}
             - name: PROBOD_BRANDING
@@ -696,6 +720,9 @@ spec:
             {{- with .Values.extraEnv }}
             {{- $seen := dict }}
             {{- range . }}
+            {{- if or (hasPrefix "PROBOD_ENCRYPTION_" .name) (eq .name "PROBOD_KMS_KEY_ARN") }}
+            {{- fail "extraEnv: configure encryption through probo.encryption or probo.encryptionKey instead" }}
+            {{- end }}
             {{- if hasKey $seen .name }}
             {{- fail (printf "extraEnv: environment variable %q is listed more than once" .name) }}
             {{- end }}
@@ -731,10 +758,16 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+            - name: probod-config
+              mountPath: /run/probod
           {{- with .Values.volumeMounts }}
             {{- toYaml . | nindent 12 }}
           {{- end }}
       volumes:
+        # A replica must never read another rollout's writer or migration target.
+        - name: probod-config
+          emptyDir:
+            medium: Memory
         - name: data
         {{- if .Values.persistence.enabled }}
           persistentVolumeClaim:

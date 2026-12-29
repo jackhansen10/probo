@@ -22,8 +22,6 @@ package probo
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"net/url"
 	"strings"
@@ -56,11 +54,6 @@ type (
 	}
 )
 
-func (s *AuditProgramService) calendarFeedSecret() string {
-	sum := sha256.Sum256(append([]byte("audit-program-calendar-feed:"), s.svc.encryptionKey[:]...))
-	return hex.EncodeToString(sum[:])
-}
-
 func (s *AuditProgramService) ExportCalendar(
 	ctx context.Context,
 	scope coredata.Scoper,
@@ -72,7 +65,7 @@ func (s *AuditProgramService) ExportCalendar(
 	}
 
 	token, err := statelesstoken.NewToken(
-		s.calendarFeedSecret(),
+		s.svc.calendarFeedKey,
 		auditProgramCalendarFeedTokenType,
 		auditProgramCalendarFeedTokenTTL,
 		auditProgramCalendarFeedTokenData{
@@ -106,7 +99,7 @@ func (s *AuditProgramService) ExportCalendarICSByToken(
 	token string,
 ) ([]byte, string, error) {
 	payload, err := statelesstoken.ValidateToken[auditProgramCalendarFeedTokenData](
-		s.calendarFeedSecret(),
+		s.svc.calendarFeedKey,
 		auditProgramCalendarFeedTokenType,
 		token,
 	)

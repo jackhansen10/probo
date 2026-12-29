@@ -23,9 +23,12 @@ package probod
 import (
 	"context"
 	"crypto"
+	"crypto/hmac"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -73,6 +76,7 @@ import (
 	"go.probo.inc/probo/pkg/crypto/passwdhash"
 	"go.probo.inc/probo/pkg/document"
 	employeeportalmgmt "go.probo.inc/probo/pkg/employeeportal/management"
+	"go.probo.inc/probo/pkg/encryptionmigration"
 	"go.probo.inc/probo/pkg/esign"
 	"go.probo.inc/probo/pkg/evidencedescriber"
 	"go.probo.inc/probo/pkg/filemanager"
@@ -155,7 +159,6 @@ func New() *Implm {
 				},
 				Cookie: CookieConfig{
 					Name:     "SSID",
-					Secret:   "this-is-a-secure-secret-for-cookie-signing-at-least-32-bytes",
 					Duration: 24,
 					Domain:   "localhost",
 					Secure:   true,
@@ -302,10 +305,23 @@ func (impl *Implm) Run(
 		return fmt.Errorf("cannot parse base URL: %w", err)
 	}
 
-	var encryptionKey cipher.EncryptionKey
-	if err := encryptionKey.UnmarshalText([]byte(impl.cfg.EncryptionKey)); err != nil {
+	encryptionKey, err := impl.cfg.LoadEncryption(ctx)
+	if err != nil {
 		rootSpan.RecordError(err)
-		return fmt.Errorf("cannot parse encryption key: %w", err)
+		return fmt.Errorf("cannot configure application encryption: %w", err)
+	}
+
+	// Installing readers or changing the writer must not start a backfill.
+	// Operators set the target only after the previous writers have drained.
+	var migrationKeys encryptionmigration.Keyring
+
+	if cfg := impl.cfg.Encryption; cfg != nil && cfg.MigrationTarget != "" {
+		ring, ok := encryptionKey.(encryptionmigration.Keyring)
+		if !ok || ring.WriteKey() != cfg.MigrationTarget {
+			return fmt.Errorf("encryption migration target must match the active write key")
+		}
+
+		migrationKeys = ring
 	}
 
 	wg := sync.WaitGroup{}
@@ -334,10 +350,10 @@ func (impl *Implm) Run(
 		return fmt.Errorf("cannot get pepper bytes: %w", err)
 	}
 
-	_, err = impl.cfg.Auth.GetCookieSecretBytes()
+	feedKey, err := calendarFeedKey(impl.cfg.Auth)
 	if err != nil {
 		rootSpan.RecordError(err)
-		return fmt.Errorf("cannot get cookie secret bytes: %w", err)
+		return fmt.Errorf("cannot derive calendar feed key: %w", err)
 	}
 
 	if err := impl.cfg.Auth.Cookie.Validate(); err != nil {
@@ -872,6 +888,7 @@ func (impl *Implm) Run(
 	proboService, err := probo.NewService(
 		ctx,
 		encryptionKey,
+		feedKey,
 		pgClient,
 		s3Client,
 		impl.cfg.AWS.Bucket,
@@ -1208,6 +1225,28 @@ func (impl *Implm) Run(
 	weeklyHour := impl.cfg.Notifications.Weekly.Hour
 	if weeklyHour < 0 || weeklyHour > 23 {
 		return fmt.Errorf("notification weekly hour must be between 0 and 23")
+	}
+
+	stopEncryptionMigration := func() {}
+
+	if migrationKeys != nil {
+		migrationWorker := encryptionmigration.NewWorker(
+			pgClient,
+			migrationKeys,
+			l.Named("encryption-migration"),
+			worker.WithRegisterer(r),
+			worker.WithTracerProvider(tp),
+		)
+		migrationCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
+		stopEncryptionMigration = stop
+
+		wg.Go(
+			func() {
+				if err := migrationWorker.Run(migrationCtx); err != nil {
+					cancel(fmt.Errorf("encryption migration worker crashed: %w", err))
+				}
+			},
+		)
 	}
 
 	mailerCtx, stopMailer := context.WithCancel(context.Background())
@@ -2033,6 +2072,7 @@ func (impl *Implm) Run(
 	<-ctx.Done()
 
 	stopApiServer()
+	stopEncryptionMigration()
 	stopNotifications()
 	stopCompliancePortalServer()
 	stopWebhookWorker()
@@ -2284,7 +2324,7 @@ func (impl *Implm) runCompliancePortalServer(
 	pgClient *pg.Client,
 	trustRouter http.Handler,
 	visitorService *visitor.Service,
-	encryptionKey cipher.EncryptionKey,
+	encryptionKey cipher.Backend,
 ) error {
 	tracer := tp.Tracer("go.probo.inc/probo/pkg/probod")
 
@@ -2390,12 +2430,6 @@ func (impl *Implm) runCompliancePortalServer(
 	}
 
 	certSelector := certmanager.NewSelector(pgClient, encryptionKey)
-
-	warmer := certmanager.NewCacheStore(pgClient, encryptionKey, l)
-	if err := warmer.WarmCache(ctx); err != nil {
-		span.RecordError(err)
-		l.ErrorCtx(ctx, "cannot warm certificate cache", log.Error(err))
-	}
 
 	httpACMEHandler := certmanager.NewACMEChallengeHandler(
 		pgClient,
@@ -2643,6 +2677,21 @@ func listenCollaboration(
 		case <-timer.C:
 		}
 	}
+}
+
+// Calendar links must survive encryption key rotation. Give them a dedicated
+// key without passing the cookie secret to the application service.
+func calendarFeedKey(auth AuthConfig) (string, error) {
+	secret, err := auth.GetCookieSecretBytes()
+	if err != nil {
+		return "", fmt.Errorf("cannot get cookie secret bytes: %w", err)
+	}
+	defer clear(secret)
+
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte("probo/audit-program/calendar-feed/v1"))
+
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
 }
 
 func authSecureCookieConfig(c CookieConfig, maxAgeSeconds int) (securecookie.Config, error) {

@@ -21,6 +21,8 @@
 package cipher
 
 import (
+	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -31,8 +33,36 @@ import (
 )
 
 type (
+	// Backend encrypts and decrypts application values. The purpose must be
+	// stable across the write, read and any migration of a given field.
+	Backend interface {
+		Encrypt(ctx context.Context, purpose string, plaintext []byte) ([]byte, error)
+		Decrypt(ctx context.Context, purpose string, ciphertext []byte) ([]byte, error)
+	}
+
 	EncryptionKey [32]byte
 )
+
+var (
+	_ Backend = EncryptionKey{}
+	_ Backend = (*KMS)(nil)
+	_ Backend = (*Keyring)(nil)
+)
+
+func (k EncryptionKey) Encrypt(_ context.Context, _ string, data []byte) ([]byte, error) {
+	return Encrypt(data, k)
+}
+
+func (k EncryptionKey) Decrypt(ctx context.Context, purpose string, data []byte) ([]byte, error) {
+	// Upgraded replicas still configured with PROBOD_ENCRYPTION_KEY write
+	// the old format, but must read named v1 writes during reader rollout.
+	if bytes.HasPrefix(data, []byte(keyringMagic)) {
+		reader := Keyring{keys: map[keyringHeader]Backend{newKeyringHeader("v1", k): k}}
+		return reader.Decrypt(ctx, purpose, data)
+	}
+
+	return Decrypt(data, k)
+}
 
 func (k EncryptionKey) Bytes() []byte {
 	return k[:]
@@ -67,6 +97,10 @@ func (k EncryptionKey) MarshalJSON() ([]byte, error) {
 }
 
 func Encrypt(data []byte, key EncryptionKey) ([]byte, error) {
+	return encrypt(data, key, nil)
+}
+
+func encrypt(data []byte, key EncryptionKey, aad []byte) ([]byte, error) {
 	block, err := aes.NewCipher(key.Bytes())
 	if err != nil {
 		return nil, err
@@ -82,12 +116,16 @@ func Encrypt(data []byte, key EncryptionKey) ([]byte, error) {
 		return nil, err
 	}
 
-	ciphertext := aesgcm.Seal(nonce, nonce, data, nil)
+	ciphertext := aesgcm.Seal(nonce, nonce, data, aad)
 
 	return ciphertext, nil
 }
 
 func Decrypt(data []byte, key EncryptionKey) ([]byte, error) {
+	return decrypt(data, key, nil)
+}
+
+func decrypt(data []byte, key EncryptionKey, aad []byte) ([]byte, error) {
 	block, err := aes.NewCipher(key.Bytes())
 	if err != nil {
 		return nil, err
@@ -104,7 +142,7 @@ func Decrypt(data []byte, key EncryptionKey) ([]byte, error) {
 
 	nonce, ciphertext := data[:12], data[12:]
 
-	plaintext, err := aesgcm.Open(nil, nonce, ciphertext, nil)
+	plaintext, err := aesgcm.Open(nil, nonce, ciphertext, aad)
 	if err != nil {
 		return nil, fmt.Errorf("cannot decrypt: %w", err)
 	}

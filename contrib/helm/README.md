@@ -174,7 +174,7 @@ HAProxy Ingress LoadBalancer
 
 All deployments require:
 
-- `probo.encryptionKey` - For data encryption at rest
+- [Encryption settings](#encryption-backends) for the selected backend
 - `probo.auth.cookieSecret` - For session management
 - `probo.auth.passwordPepper` - For password hashing
 - `probo.trustAuth.tokenSecret` - For trust center tokens
@@ -306,7 +306,10 @@ helm install my-probo ././charts/probo \
 
 ### Using External Secrets Operator
 
-Example with AWS Secrets Manager:
+For named encryption keys, set `probo.encryption.existingSecret: probo-encryption`
+and `probo.encryption.writeKey` in Helm. Leave `probo.encryption.keys`
+and `probo.encryptionKey` unset. This example sources the JSON key map
+from AWS Secrets Manager.
 
 ```yaml
 apiVersion: external-secrets.io/v1beta1
@@ -318,14 +321,11 @@ spec:
     name: aws-secrets-manager
     kind: SecretStore
   target:
-    name: probo
+    name: probo-encryption
   data:
-    - secretKey: encryption-key
+    - secretKey: encryption-keys
       remoteRef:
-        key: probo/encryption-key
-    - secretKey: db-password
-      remoteRef:
-        key: probo/db-password
+        key: probo/encryption-keys
 ```
 
 ### Native AWS resolution (probod-bootstrap)
@@ -390,9 +390,26 @@ env:
     value: "awsps:///probo/probod/oauth2_signing_key"
 ```
 
-When `PROBOD_ENCRYPTION_KEY` is set (including `aws://`, `awssm://`, or
-`awsps://` references), the container entrypoint runs `probod-bootstrap` to
-regenerate the config from all `PROBOD_*` env vars.
+### Encryption backends
+
+Choose the legacy local `probo.encryptionKey` or named `probo.encryption`,
+never both. The chart uses Secret references for `PROBOD_ENCRYPTION_KEY`,
+`PROBOD_ENCRYPTION_KEYS` (a JSON map of `{backend, key}` descriptors).
+The named configuration sets
+`PROBOD_ENCRYPTION_WRITE_KEY` and, when specified,
+`PROBOD_ENCRYPTION_MIGRATION_TARGET`, `PROBOD_ENCRYPTION_LEGACY_KEY` and
+`PROBOD_ENCRYPTION_LEGACY_KMS_KEY` directly. Partial settings trigger
+bootstrap validation even when a config file already exists.
+
+Upgrade with the legacy encryption key first.
+Prepare every reader with both keys, then switch
+`writeKey` everywhere, keeping `migrationTarget` empty through both stages.
+Drain old writers before explicitly setting the matching target for bounded
+background backfill. Follow the
+[retirement checks](../../cmd/probod-bootstrap/README.md#before-retiring-a-reader)
+before removing any reader. Reverse the sequence to roll back. See the
+[chart examples and rollout steps](charts/probo/README.md#encryption-backends)
+and [migration and IAM guide](../../cmd/probod-bootstrap/README.md).
 
 ## Full Values
 
@@ -474,7 +491,13 @@ regenerate the config from all `PROBOD_*` env vars.
 | metrics.serviceMonitor.labels                           | object  | `{}`                                               | Labels for the ServiceMonitor                                                                       |
 | metrics.serviceMonitor.relabelings                      | list    | `[]`                                               | Relabeling configs for the ServiceMonitor                                                           |
 | probo.baseUrl                                           | string  | `"probo.example.com"`                              | Public hostname where Probo will be accessible                                                      |
-| probo.encryptionKey                                     | string  | `""`                                               | **REQUIRED** Base64-encoded encryption key (generate with: openssl rand -base64 32)                 |
+| probo.encryptionKey                                     | string  | `""`                                               | Legacy base64-encoded 32-byte local key; mutually exclusive with named keys                          |
+| probo.encryption.keys                                   | object  | `{}`                                               | Named descriptors: `local` with a base64-encoded 32-byte key or `aws-kms` with a full key ARN        |
+| probo.encryption.existingSecret                         | string  | `""`                                               | Secret containing `encryption-keys` instead of inline keys    |
+| probo.encryption.writeKey                               | string  | `""`                                               | Required key name for new writes when using named keys                                              |
+| probo.encryption.migrationTarget                        | string  | `""`                                               | Optional backfill target; must equal `writeKey` when set                                           |
+| probo.encryption.legacyKey                              | string  | `""`                                               | Reader for unlabelled local data; defaults to `v1` if `v1` is local                                 |
+| probo.encryption.legacyKmsKey                           | string  | `""`                                               | Reader for pre-release unlabelled KMS data only                                                    |
 | probo.oauth2.signingKey                                 | string  | `""`                                               | **REQUIRED** PEM private key for OAuth2 signing (set with --set-file)                                |
 | probo.identityFederation.enabled                                | bool    | `false`                                            | Serve the outbound OIDC issuer used to federate into customer cloud accounts                        |
 | probo.identityFederation.issuerBaseUrl                          | string  | `""`                                               | Advertised issuer base; empty serves it at {baseUrl}/federation. Immutable once customers register it |
