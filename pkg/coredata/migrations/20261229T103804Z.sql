@@ -18,21 +18,20 @@
 -- OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 -- SOFTWARE.
 
--- Neither the original placeholder nor a config-driven checkpoint is an
--- operator request. Keep already migrated ciphertext; a new scan skips it.
-LOCK TABLE encryption_migration IN ACCESS EXCLUSIVE MODE;
-DELETE FROM encryption_migration;
+-- Only certificates.encrypted_ssl_private_key is authoritative. Keep the
+-- cache table available to older replicas during the rolling upgrade.
+DELETE FROM cached_certificates;
 
--- Operators insert only a logical key ID. The first matching worker sets
--- the cursor and takes a fresh lease, including after a delete/reinsert.
-ALTER TABLE encryption_migration
-    DROP COLUMN singleton,
-    ADD COLUMN singleton BOOLEAN GENERATED ALWAYS AS (TRUE) STORED PRIMARY KEY,
-    ALTER COLUMN target TYPE TEXT COLLATE "C",
-    ADD CHECK (target ~ '^[A-Za-z0-9_.-]{1,64}$'),
-    DROP COLUMN generation,
-    ADD COLUMN lease_id UUID,
-    ALTER COLUMN source_index DROP NOT NULL,
-    ALTER COLUMN available_at DROP NOT NULL,
-    ALTER COLUMN updated_at DROP NOT NULL,
-    ADD COLUMN last_pass_at TIMESTAMPTZ;
+-- An empty table disables backfill. Operators insert only the logical key
+-- ID; one matching replica at a time leases the shared cursor.
+CREATE TABLE encryption_migration (
+    singleton BOOLEAN GENERATED ALWAYS AS (TRUE) STORED PRIMARY KEY,
+    target TEXT COLLATE "C" NOT NULL CHECK (target ~ '^[A-Za-z0-9_.-]{1,64}$'),
+    lease_id UUID,
+    source_index INTEGER,
+    last_id TEXT,
+    last_sub TEXT,
+    available_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ,
+    last_pass_at TIMESTAMPTZ
+);

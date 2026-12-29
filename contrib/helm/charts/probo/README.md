@@ -183,9 +183,8 @@ set both keys; an empty pair is rejected when `s3.endpoint` is set.
 ### Encryption Backends
 
 Keep `probo.encryptionKey` for a legacy local deployment. To use named keys,
-clear it and configure `probo.encryption` instead. Remove the obsolete
-`probo.encryptionBackend` and `probo.kmsKeyArn` values, including any carried
-over by `--reuse-values`. Do not supply encryption settings via `extraEnv`.
+clear it and configure `probo.encryption` instead. Do not supply encryption
+settings via `extraEnv`.
 
 Example reader preparation for an existing local database:
 
@@ -201,19 +200,21 @@ probo:
 
 Each name identifies one key permanently. Use a full KMS key ARN, not an
 alias. For unlabelled local data, `legacyKey` defaults to `v1` when `v1` is
-local. Set `legacyKmsKey` only for unlabelled KMS data from pre-release builds.
+local. Leave `legacyKmsKey` unset when migrating from local AES.
 For a new KMS-only database, omit `v1` and set `writeKey: v2`.
 
 The chart stores `keys` as a JSON object in the application Secret. To keep
 key material out of Helm values and release history, omit `keys` and set
 `probo.encryption.existingSecret` to a separate Secret in the same namespace.
-It must contain `encryption-keys` (the JSON object). Use a new
-Secret name or restart pods after changes: the chart checksum only tracks
-chart-managed secrets.
+It must contain `encryption-keys` (the JSON object). When switching from
+inline keys, supply the complete desired values without `--reuse-values`;
+otherwise Helm can retain the old key map. Previous releases still contain
+any keys already supplied inline. Use a new Secret name or restart pods
+after changes: the chart checksum only tracks chart-managed secrets.
 
 #### Upgrading and rolling back
 
-Follow the [bootstrap guide](../../../../cmd/probod-bootstrap/README.md)
+Follow the [encryption migration guide](../../../../pkg/encryptionmigration/README.md)
 for IAM permissions and migration checks. Each replica
 renders its own config in memory at `/run/probod/config.yml`, even when
 `/data` is a shared persistent volume.
@@ -231,9 +232,9 @@ After the previous pods have drained, securely remove any obsolete
    writers, including workers, before continuing.
 4. Run `INSERT INTO encryption_migration (target) VALUES ('v2');` on the primary.
    Only replicas with a matching `writeKey` process it. Use the
-   [SQL controls](../../../../cmd/probod-bootstrap/README.md#control-backfill-in-postgresql)
+   [SQL controls](../../../../pkg/encryptionmigration/README.md#control-backfill-in-postgresql)
    to inspect progress and stop backfill without restarting pods. Follow the
-   [retirement checks](../../../../cmd/probod-bootstrap/README.md#before-retiring-a-reader)
+   [retirement checks](../../../../pkg/encryptionmigration/README.md#before-retiring-a-reader)
    before removing `v1` and its legacy reference. A completed pass alone
    does not prove readability. Retain keys needed to restore backups.
 5. To roll back, delete the request, ensure both keys are available everywhere,

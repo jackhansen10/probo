@@ -2,7 +2,7 @@ services:
   probo:
     image: "artifact.probo.inc/probo/probo:latest"
     environment:
-      # Single local key OR named keys. See cmd/probod-bootstrap/README.md.
+      # Single local key OR named keys. See pkg/encryptionmigration/README.md.
       PROBOD_ENCRYPTION_KEY:
       PROBOD_ENCRYPTION_KEYS:
       PROBOD_ENCRYPTION_WRITE_KEY:

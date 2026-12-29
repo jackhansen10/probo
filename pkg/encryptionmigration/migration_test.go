@@ -139,6 +139,7 @@ func database(t *testing.T) *pg.Client {
 CREATE TEMP TABLE connectors (id text PRIMARY KEY, provider text, encrypted_connection bytea NOT NULL, settings jsonb);
 CREATE TEMP TABLE certificates (id text PRIMARY KEY, encrypted_ssl_private_key bytea);
 CREATE TEMP TABLE cached_certificates (domain text PRIMARY KEY, private_key_pem text NOT NULL);
+INSERT INTO cached_certificates VALUES ('old.example.org', 'legacy cache fixture');
 CREATE TEMP TABLE webhook_subscriptions (id text PRIMARY KEY, encrypted_signing_secret bytea NOT NULL);
 CREATE TEMP TABLE slackbot_installations (id text PRIMARY KEY, encrypted_access_token bytea NOT NULL, encrypted_refresh_token bytea);
 CREATE TEMP TABLE slackbot_bind_callbacks (team_id text, user_id text, encrypted_response_url bytea NOT NULL, PRIMARY KEY (team_id, user_id));
@@ -146,16 +147,10 @@ CREATE TEMP TABLE slackbot_interactive_commands (id text PRIMARY KEY, encrypted_
 CREATE TEMP TABLE asana_webhook_handshakes (nonce text PRIMARY KEY, secret_ciphertext bytea NOT NULL);`,
 	)
 
-	schema, err := coredata.Migrations.ReadFile("migrations/20261228T161148Z.sql")
+	schema, err := coredata.Migrations.ReadFile("migrations/20261229T103804Z.sql")
 	require.NoError(t, err)
 	exec(t, db, strings.ReplaceAll(string(schema), "CREATE TABLE", "CREATE TEMP TABLE"))
-
-	// An old worker's checkpoint is not an operator request.
-	exec(t, db, `UPDATE encryption_migration SET target = 'v2', generation = 1, source_index = 3`)
-
-	activation, err := coredata.Migrations.ReadFile("migrations/20261229T103804Z.sql")
-	require.NoError(t, err)
-	exec(t, db, string(activation))
+	check(t, db, `SELECT NOT EXISTS (SELECT FROM cached_certificates)`)
 
 	return db
 }

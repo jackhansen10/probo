@@ -115,7 +115,7 @@ probo:
   #   # existingSecret: probo-encryption
   #   writeKey: v1
   #   legacyKey: v1
-  #   legacyKmsKey: "" # Only for pre-release unlabelled KMS data.
+  #   legacyKmsKey: "" # Only for KMS data without a keyring header.
 
   service:
     port: 8080

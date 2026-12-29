@@ -404,12 +404,12 @@ bootstrap validation even when a config file already exists.
 Upgrade with the legacy encryption key first.
 Prepare every reader with both keys, then switch
 `writeKey` everywhere, keeping the `encryption_migration` table empty.
-Drain old writers before [starting backfill in PostgreSQL](../../cmd/probod-bootstrap/README.md#control-backfill-in-postgresql).
+Drain old writers before [starting backfill in PostgreSQL](../../pkg/encryptionmigration/README.md#control-backfill-in-postgresql).
 No Helm upgrade is needed to start or stop the worker's scans. Follow the
-[retirement checks](../../cmd/probod-bootstrap/README.md#before-retiring-a-reader)
+[retirement checks](../../pkg/encryptionmigration/README.md#before-retiring-a-reader)
 before removing any reader. Reverse the sequence to roll back. See the
 [chart examples and rollout steps](charts/probo/README.md#encryption-backends)
-and [migration and IAM guide](../../cmd/probod-bootstrap/README.md).
+and [migration and IAM guide](../../pkg/encryptionmigration/README.md).
 
 ## Full Values
 
@@ -496,7 +496,7 @@ and [migration and IAM guide](../../cmd/probod-bootstrap/README.md).
 | probo.encryption.existingSecret                         | string  | `""`                                               | Secret containing `encryption-keys` instead of inline keys    |
 | probo.encryption.writeKey                               | string  | `""`                                               | Required key name for new writes when using named keys                                              |
 | probo.encryption.legacyKey                              | string  | `""`                                               | Reader for unlabelled local data; defaults to `v1` if `v1` is local                                 |
-| probo.encryption.legacyKmsKey                           | string  | `""`                                               | Reader for pre-release unlabelled KMS data only                                                    |
+| probo.encryption.legacyKmsKey                           | string  | `""`                                               | Reader for KMS data without a keyring header                                                       |
 | probo.oauth2.signingKey                                 | string  | `""`                                               | **REQUIRED** PEM private key for OAuth2 signing (set with --set-file)                                |
 | probo.identityFederation.enabled                                | bool    | `false`                                            | Serve the outbound OIDC issuer used to federate into customer cloud accounts                        |
 | probo.identityFederation.issuerBaseUrl                          | string  | `""`                                               | Advertised issuer base; empty serves it at {baseUrl}/federation. Immutable once customers register it |

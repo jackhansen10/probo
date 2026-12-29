@@ -191,7 +191,7 @@ probo:
   # This should match your ingress host
   baseUrl: probo.example.com
   # Legacy local configuration: one base64-encoded 32-byte key.
-  # Clear this when switching to named keys. See cmd/probod-bootstrap/README.md.
+  # Clear this when switching to named keys. See pkg/encryptionmigration/README.md.
   encryptionKey: ""
   encryption:
     # Map of key names to descriptors, stored as JSON in the application Secret.
@@ -203,7 +203,7 @@ probo:
     writeKey: ""
     # Unlabelled local data defaults to v1 if v1 is local.
     legacyKey: ""
-    # Only for unlabelled KMS data written by pre-release builds.
+    # Only for KMS data without a keyring header.
     legacyKmsKey: ""
 
   service:
