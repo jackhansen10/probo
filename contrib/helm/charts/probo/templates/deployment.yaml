@@ -91,10 +91,6 @@ spec:
                   key: encryption-keys
             - name: PROBOD_ENCRYPTION_WRITE_KEY
               value: {{ $encryption.writeKey | quote }}
-            {{- with $encryption.migrationTarget }}
-            - name: PROBOD_ENCRYPTION_MIGRATION_TARGET
-              value: {{ . | quote }}
-            {{- end }}
             {{- with $encryption.legacyKey }}
             - name: PROBOD_ENCRYPTION_LEGACY_KEY
               value: {{ . | quote }}
@@ -764,7 +760,7 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
       volumes:
-        # A replica must never read another rollout's writer or migration target.
+        # A replica must never read another rollout's writer.
         - name: probod-config
           emptyDir:
             medium: Memory

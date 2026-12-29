@@ -159,16 +159,14 @@ func TestBuilder_Build_EncryptionRoundTrip(t *testing.T) {
 					env["PROBOD_ENCRYPTION_WRITE_KEY"] = "remote"
 					env["PROBOD_ENCRYPTION_LEGACY_KEY"] = "original"
 					env["PROBOD_ENCRYPTION_LEGACY_KMS_KEY"] = "remote"
-					env["PROBOD_ENCRYPTION_MIGRATION_TARGET"] = "remote"
 					want = &probodconfig.EncryptionConfig{
 						Keys: map[string]probodconfig.KeyConfig{
 							"original": {Backend: "local", Key: key},
 							"remote":   {Backend: "aws-kms", Key: arn},
 						},
-						WriteKey:        "remote",
-						MigrationTarget: "remote",
-						LegacyKey:       "original",
-						LegacyKMSKey:    "remote",
+						WriteKey:     "remote",
+						LegacyKey:    "original",
+						LegacyKMSKey: "remote",
 					}
 				}
 
@@ -248,7 +246,6 @@ func TestBuilder_Build_StrayEncryptionSettings(t *testing.T) {
 		"PROBOD_KMS_KEY_ARN",
 		"PROBOD_ENCRYPTION_LEGACY_KEY",
 		"PROBOD_ENCRYPTION_LEGACY_KMS_KEY",
-		"PROBOD_ENCRYPTION_MIGRATION_TARGET",
 	} {
 		t.Run(
 			field,

@@ -12,7 +12,7 @@ fi
 # Empty Compose substitutions must not override a mounted configuration.
 # A partial named keyring must still pass bootstrap validation.
 if [[ -n "${PROBOD_ENCRYPTION_KEY:-}" || -v PROBOD_ENCRYPTION_KEYS ||
-  -v PROBOD_ENCRYPTION_WRITE_KEY || -v PROBOD_ENCRYPTION_MIGRATION_TARGET ||
+  -v PROBOD_ENCRYPTION_WRITE_KEY ||
   -v PROBOD_ENCRYPTION_LEGACY_KEY || -v PROBOD_ENCRYPTION_LEGACY_KMS_KEY ]]; then
   echo "Generating configuration file from environment variables at: $CONFIG_FILE"
   probod-bootstrap -output "$CONFIG_FILE"

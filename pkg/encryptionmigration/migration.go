@@ -235,7 +235,7 @@ func (m *migration) replace(ctx context.Context, src source, row record, next []
 	err := m.db.WithTx(
 		ctx,
 		func(ctx context.Context, tx pg.Tx) error {
-			if err := m.claim.lock(ctx, tx); err != nil {
+			if err := m.claim.lock(ctx, tx, m.target.WriteKey()); err != nil {
 				return err
 			}
 

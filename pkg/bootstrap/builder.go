@@ -763,17 +763,16 @@ func (b *Builder) buildEncryption() (*probodconfig.EncryptionConfig, error) {
 	raw := b.resolver.getEnv("PROBOD_ENCRYPTION_KEYS")
 
 	cfg := &probodconfig.EncryptionConfig{
-		WriteKey:        b.resolver.getEnv("PROBOD_ENCRYPTION_WRITE_KEY"),
-		MigrationTarget: b.resolver.getEnv("PROBOD_ENCRYPTION_MIGRATION_TARGET"),
-		LegacyKey:       b.resolver.getEnv("PROBOD_ENCRYPTION_LEGACY_KEY"),
-		LegacyKMSKey:    b.resolver.getEnv("PROBOD_ENCRYPTION_LEGACY_KMS_KEY"),
+		WriteKey:     b.resolver.getEnv("PROBOD_ENCRYPTION_WRITE_KEY"),
+		LegacyKey:    b.resolver.getEnv("PROBOD_ENCRYPTION_LEGACY_KEY"),
+		LegacyKMSKey: b.resolver.getEnv("PROBOD_ENCRYPTION_LEGACY_KMS_KEY"),
 	}
 	if err := b.resolver.Err(); err != nil {
 		return nil, fmt.Errorf("cannot resolve encryption settings: %w", err)
 	}
 
 	if raw == "" {
-		if cfg.WriteKey != "" || cfg.MigrationTarget != "" || cfg.LegacyKey != "" || cfg.LegacyKMSKey != "" {
+		if cfg.WriteKey != "" || cfg.LegacyKey != "" || cfg.LegacyKMSKey != "" {
 			return nil, errors.New("PROBOD_ENCRYPTION_KEYS is required for named encryption settings")
 		}
 

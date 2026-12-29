@@ -223,19 +223,22 @@ After the previous pods have drained, securely remove any obsolete
 1. Upgrade all replicas to an image supporting named keys with the
    original `probo.encryptionKey`. Existing calendar links must be
    regenerated after this upgrade or a rotation of `probo.auth.cookieSecret`.
-2. Prepare all readers with both keys, `writeKey: v1` and no `migrationTarget`.
+2. Prepare all readers with both keys, `writeKey: v1` and an empty `encryption_migration` table.
    Keep the original local key under the name `v1`: upgraded replicas still
    using `probo.encryptionKey` can read labelled `v1` writes; older binaries
    cannot.
-3. Switch `writeKey` to `v2` everywhere, still without a target. Drain all old
+3. Switch `writeKey` to `v2` everywhere. Drain all old
    writers, including workers, before continuing.
-4. Explicitly set `migrationTarget: v2` to enable bounded background backfill.
-   The target must match `writeKey`. Follow the
+4. Run `INSERT INTO encryption_migration (target) VALUES ('v2');` on the primary.
+   Only replicas with a matching `writeKey` process it. Use the
+   [SQL controls](../../../../cmd/probod-bootstrap/README.md#control-backfill-in-postgresql)
+   to inspect progress and stop backfill without restarting pods. Follow the
    [retirement checks](../../../../cmd/probod-bootstrap/README.md#before-retiring-a-reader)
    before removing `v1` and its legacy reference. A completed pass alone
    does not prove readability. Retain keys needed to restore backups.
-5. To roll back, clear the target, ensure both keys are available everywhere,
-   switch writers to `v1`, drain `v2` writers, then set `migrationTarget: v1`.
+5. To roll back, delete the request, ensure both keys are available everywhere,
+   switch writers to `v1`, drain `v2` writers, then run
+   `INSERT INTO encryption_migration (target) VALUES ('v1');`.
    Repeat the retirement checks before removing `v2`. Keep a named-key-capable
    configuration while labelled data exists.
 

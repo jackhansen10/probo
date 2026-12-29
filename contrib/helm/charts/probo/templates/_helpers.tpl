@@ -191,7 +191,7 @@ Validate encryption settings before rendering the application Secret.
 {{- if or (hasKey $p "encryptionBackend") (hasKey $p "kmsKeyArn") -}}
   {{- fail "probo.encryptionBackend and probo.kmsKeyArn were removed; use probo.encryption" -}}
 {{- end -}}
-{{- if or (not (kindIs "map" $e)) (omit $e "keys" "existingSecret" "writeKey" "migrationTarget" "legacyKey" "legacyKmsKey") -}}
+{{- if or (not (kindIs "map" $e)) (omit $e "keys" "existingSecret" "writeKey" "legacyKey" "legacyKmsKey") -}}
   {{- fail "probo.encryption must be a map of supported encryption settings" -}}
 {{- end -}}
 {{- $keyID := "^[A-Za-z0-9_.-]{1,64}$" -}}
@@ -203,15 +203,12 @@ Validate encryption settings before rendering the application Secret.
     {{- fail (printf "probo.encryption.%s must be a valid key name" $field) -}}
   {{- end -}}
 {{- end -}}
-{{- if or $e.keys $e.existingSecret $e.writeKey $e.migrationTarget $e.legacyKey $e.legacyKmsKey -}}
+{{- if or $e.keys $e.existingSecret $e.writeKey $e.legacyKey $e.legacyKmsKey -}}
   {{- if $p.encryptionKey -}}
     {{- fail "probo.encryptionKey must be empty when using probo.encryption" -}}
   {{- end -}}
   {{- if not $e.writeKey -}}
     {{- fail "probo.encryption.writeKey is required with named keys" -}}
-  {{- end -}}
-  {{- if and $e.migrationTarget (ne $e.migrationTarget $e.writeKey) -}}
-    {{- fail "probo.encryption.migrationTarget must match writeKey" -}}
   {{- end -}}
   {{- if $e.existingSecret -}}
     {{- if $e.keys -}}

@@ -311,19 +311,6 @@ func (impl *Implm) Run(
 		return fmt.Errorf("cannot configure application encryption: %w", err)
 	}
 
-	// Installing readers or changing the writer must not start a backfill.
-	// Operators set the target only after the previous writers have drained.
-	var migrationKeys encryptionmigration.Keyring
-
-	if cfg := impl.cfg.Encryption; cfg != nil && cfg.MigrationTarget != "" {
-		ring, ok := encryptionKey.(encryptionmigration.Keyring)
-		if !ok || ring.WriteKey() != cfg.MigrationTarget {
-			return fmt.Errorf("encryption migration target must match the active write key")
-		}
-
-		migrationKeys = ring
-	}
-
 	wg := sync.WaitGroup{}
 
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -1229,7 +1216,8 @@ func (impl *Implm) Run(
 
 	stopEncryptionMigration := func() {}
 
-	if migrationKeys != nil {
+	// Named keyrings poll for an explicit database request matching their writer.
+	if migrationKeys, ok := encryptionKey.(encryptionmigration.Keyring); ok {
 		migrationWorker := encryptionmigration.NewWorker(
 			pgClient,
 			migrationKeys,

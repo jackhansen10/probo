@@ -56,8 +56,7 @@ func TestLoadEncryption_NamedLocalKeys(t *testing.T) {
 				"v1": {"backend": "local", "key": "` + testKey + `"},
 				"v2": {"backend": "local", "key": "` + testOtherKey + `"}
 			},
-			"write-key": "v2",
-			"migration-target": "v2"
+			"write-key": "v2"
 		}
 	}`)
 	require.NoError(t, json.Unmarshal(data, &cfg))
@@ -124,8 +123,6 @@ func TestValidateEncryption_InvalidConfig(t *testing.T) {
 		{"invalid key id", func(c *probodconfig.Config) { c.Encryption.Keys["a/b"] = c.Encryption.Keys["v1"] }},
 		{"missing writer", func(c *probodconfig.Config) { c.Encryption.WriteKey = "" }},
 		{"unknown writer", func(c *probodconfig.Config) { c.Encryption.WriteKey = "v3" }},
-		{"wrong target", func(c *probodconfig.Config) { c.Encryption.MigrationTarget = "v1" }},
-		{"unknown target", func(c *probodconfig.Config) { c.Encryption.MigrationTarget = "v3" }},
 		{"unknown local reader", func(c *probodconfig.Config) { c.Encryption.LegacyKey = "v3" }},
 		{"unknown kms reader", func(c *probodconfig.Config) { c.Encryption.LegacyKMSKey = "v3" }},
 		{"wrong local reader", func(c *probodconfig.Config) { c.Encryption.LegacyKey = "v2" }},

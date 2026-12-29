@@ -3,8 +3,9 @@
 ## Application encryption and rolling key migration
 
 `probod` reads encrypted values by key ID and encrypts new values with one
-`write-key`. Its optional background worker converts existing values to the
-same key. Changing the writer alone never starts a migration. `probod-bootstrap`
+`write-key`. A row in PostgreSQL's `encryption_migration` table requests a
+background rewrite to that key. The table starts empty. Starting or stopping
+the rewrite needs no configuration change or restart. `probod-bootstrap`
 renders configuration; it does not access the database.
 
 **Calendar subscriptions:** This upgrade invalidates old feed URLs, even
@@ -27,7 +28,7 @@ untagged AES-GCM format and never runs the worker. It also reads tagged local
 `v1` values so upgraded instances can coexist during reader preparation.
 Do not replace the original key or combine it with named settings.
 
-This example shows the **active backfill** stage, not the initial rollout:
+This example shows the **new writer** stage, not the initial rollout:
 
 ```yaml
 probod:
@@ -36,14 +37,12 @@ probod:
       v1: {backend: local, key: "<existing base64 key>"}
       v2: {backend: aws-kms, key: "arn:aws:kms:eu-west-1:123456789012:key/12345678-1234-1234-1234-123456789012"}
     write-key: v2
-    migration-target: v2
 ```
 
 | Environment variable | Mounted config under `probod` | Meaning |
 | --- | --- | --- |
 | `PROBOD_ENCRYPTION_KEYS` | `encryption.keys` | Secret JSON map of IDs to `{backend,key}` objects in the environment; a map in YAML. |
 | `PROBOD_ENCRYPTION_WRITE_KEY` | `encryption.write-key` | Required ID for new writes. |
-| `PROBOD_ENCRYPTION_MIGRATION_TARGET` | `encryption.migration-target` | Omit to disable. If set, must equal the writer. |
 | `PROBOD_ENCRYPTION_LEGACY_KEY` | `encryption.legacy-key` | Reader for original untagged AES data; defaults to `v1` when that is a local key. |
 | `PROBOD_ENCRYPTION_LEGACY_KMS_KEY` | `encryption.legacy-kms-key` | Optional reader for untagged `ProboKMS` data from pre-release builds. |
 
@@ -57,9 +56,9 @@ The ID and field are authenticated with the value; never rename an ID or
 change its material in place. Unknown keys and authentication failures are
 errors, not a signal to try another key.
 
-For a **new, empty installation**, configure only the desired writer and omit
-the target. For a new local key use `openssl rand -base64 32`. For existing
-data, follow the rollout below.
+For a **new, empty installation**, configure only the desired writer and leave
+`encryption_migration` empty. For a new local key use `openssl rand -base64 32`.
+For existing data, follow the rollout below.
 
 With only `aws-kms` keys configured, Probo sends **values** to KMS `Encrypt`
 and `Decrypt` and never obtains the encryption key or a data key. Plaintext
@@ -136,20 +135,71 @@ enabling the worker. Keep legacy mappings until the
    after the rollout
    with `DELETE FROM cached_certificates;`. This does not erase old backups.
    The daemon needs `SELECT` and `UPDATE` on the affected tables and
-   `encryption_migration`, and `DELETE` on `cached_certificates`.
+   `encryption_migration`, and `DELETE` on `cached_certificates`. Reserve
+   `INSERT (target)` and `DELETE` on `encryption_migration` for operators.
 3. **Prepare readers.** Only after draining all pre-upgrade binaries,
    replace the legacy setting with the two named entries above. Use `v1`
-   for the original local key, `write-key: v1`, and **no migration target**.
+   for the original local key, `write-key: v1`, and **an empty `encryption_migration` table**.
    Wait for every replica, job and worker to have both readers.
-4. **Switch writes.** Set `write-key: v2` everywhere, still without a
-   target. Wait for all previous writers and in-flight operations to drain.
-   Do not combine this with the next deployment: one instance cannot know
-   what keys other instances or offline jobs still write.
-5. **Enable backfill.** Set `migration-target: v2` on one or more `probod`
-   replicas. Leave both readers configured everywhere. The worker runs
-   asynchronously while requests continue. See [worker behavior](#worker-behavior).
+4. **Switch writes.** Set `write-key: v2` everywhere. Wait for all previous
+   writers and in-flight operations to drain. A replica cannot know what
+   keys other instances or offline jobs still write.
+5. **Start backfill** with the [SQL below](#control-backfill-in-postgresql).
+   Leave both readers configured everywhere.
 6. **Check the rollout** before removing `v1` or any legacy reader mapping.
    Follow [Before retiring a reader](#before-retiring-a-reader) below.
+
+## Control backfill in PostgreSQL
+
+If upgrading from a pre-release build with config-driven backfill, disable
+and drain that worker before upgrading. Remove the old backfill setting
+from mounted config and Helm values. The schema upgrade discards the old
+cursor, not encrypted data. Start a new scan after all replicas upgrade.
+
+Run each step separately on the primary. **Start** only after draining old
+writers. Supply the logical ID, never key material or an ARN:
+
+```sql
+INSERT INTO encryption_migration (target) VALUES ('v2');
+```
+
+Only one request can exist. A second insert fails; inspect the current row
+instead of updating it in place. Each named-key replica polls once per second
+and claims work only if its configured `write-key` matches `target`. A
+mismatched request stays pending, even across restarts, and could activate
+on a later writer change. A request never changes the configured writer.
+
+**Inspect progress:**
+
+```sql
+SELECT target, source_index, last_id, last_sub, updated_at, available_at,
+       lease_id IS NOT NULL AND available_at > now() AS leased,
+       last_pass_at
+FROM encryption_migration;
+```
+
+No row means disabled. A NULL `source_index` means no replica has claimed
+the request. Otherwise the zero-based source and last processed key pair
+are the resume cursor. `updated_at` changes on claims and checkpoints, so
+repeated updates without cursor movement can indicate retries. `available_at`
+is the next claim time. `last_pass_at` records the last full scan and cache
+cleanup, **not** a clean pass or proof of readability. The row stays present
+and scans repeat until stopped.
+
+**Stop** after the [retirement checks](#before-retiring-a-reader) call for
+it, or to interrupt a migration:
+
+```sql
+DELETE FROM encryption_migration WHERE target = 'v2' RETURNING target;
+```
+
+Confirm the table is empty. The delete waits for any transaction holding
+the request lock. Once committed, it fences further writes, checkpoints
+and cache purges from that request. In-flight provider calls can still
+finish. Committed replacements persist; keep both readers. Reinserting a
+request starts from the beginning with a fresh lease, even for the same ID.
+If restoring a backup, check for a restored request **before starting any
+replicas** and delete it if backfill should stay off.
 
 ## Worker behavior
 
@@ -180,8 +230,8 @@ waits two minutes before rescanning for conflicts or late arrivals.
    `scanned`, `migrated` and `conflicts` are **per batch**. The worker logs
    batches with migrations or conflicts and the end of a pass, not every
    batch. If anything changed or logs are missing, observe another full pass.
-3. Clear `migration-target` everywhere, keep the writer unchanged and let
-   in-flight work finish. Confirm `SELECT count(*) FROM cached_certificates;`
+3. [Delete the request](#control-backfill-in-postgresql), keep the writer
+   unchanged and let in-flight work finish. Confirm `SELECT count(*) FROM cached_certificates;`
    returns zero on the primary. Investigate any remaining legacy writers.
 4. **A quiet pass is not proof that every value is readable.** The worker
    skips decryption for values already tagged with the target key.
@@ -195,13 +245,24 @@ waits two minutes before rescanning for conflicts or late arrivals.
 
 ## Rollback and rotation
 
-Remove the target everywhere and drain the worker **before** changing
-direction. Restore any missing readers on every process while keeping the
-current writer. Switch writes to `v1` everywhere, drain `v2` writers, then
-set `migration-target: v1`. A new target starts from the beginning after
-the prior lease and quiet period. Repeat the [retirement checks](#before-retiring-a-reader)
+Stop the current request **before** changing direction:
+
+```sql
+DELETE FROM encryption_migration WHERE target = 'v2' RETURNING target;
+```
+
+Confirm the table is empty and let in-flight work finish. Restore any missing
+readers on every process while keeping the current writer. Switch writes
+to `v1` everywhere and drain all `v2` writers. **Only then** start a new pass:
+
+```sql
+INSERT INTO encryption_migration (target) VALUES ('v1');
+```
+
+Repeat the [retirement checks](#before-retiring-a-reader)
 with `v1` as the target before removing `v2`. This restores **named local**
 encryption, not compatibility with binaries predating the keyring.
+At the stop step, use `DELETE FROM encryption_migration WHERE target = 'v1' RETURNING target;`.
 After KMS writes, rollback requires working KMS access. If a required key
 is unavailable, restore access or recover a consistent backup and its keys.
 

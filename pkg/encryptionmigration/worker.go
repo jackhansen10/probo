@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"go.gearno.de/kit/log"
 	"go.gearno.de/kit/pg"
 	"go.gearno.de/kit/worker"
@@ -45,8 +46,8 @@ type (
 
 	claim struct {
 		cursor
-		generation int64
-		source     int
+		lease  pgtype.UUID
+		source int
 	}
 )
 
@@ -58,26 +59,21 @@ func NewWorker(db *pg.Client, target Keyring, logger *log.Logger, opts ...worker
 	return worker.New("encryption-migration", h, logger, opts...)
 }
 
-// Claim a single page globally. A crashed or failed worker leaves its cursor
-// unchanged and the lease becomes claimable again after two minutes. Switching
-// direction starts a fresh scan and requires the previous worker to be quiet.
+// Only an operator can request a migration. A fresh lease ID on every claim
+// fences paused workers even if the same target is deleted and reinserted.
 func (h *handler) Claim(ctx context.Context) (claim, error) {
 	const query = `
 UPDATE encryption_migration
-SET target = $1,
-    generation = generation + 1,
-    source_index = CASE WHEN target = $1 THEN source_index ELSE 0 END,
-    last_id = CASE WHEN target = $1 THEN last_id END,
-    last_sub = CASE WHEN target = $1 THEN last_sub END,
+SET lease_id = gen_random_uuid(),
+    source_index = COALESCE(source_index, 0),
     available_at = now() + interval '2 minutes',
     updated_at = now()
 WHERE singleton IN (
     SELECT singleton FROM encryption_migration
-    WHERE available_at <= now()
-        AND (target = $1 OR updated_at <= now() - interval '2 minutes')
+    WHERE target = $1 AND (available_at IS NULL OR available_at <= now())
     FOR UPDATE SKIP LOCKED
 )
-RETURNING generation, source_index, last_id, last_sub`
+RETURNING lease_id, source_index, last_id, last_sub`
 
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -85,7 +81,7 @@ RETURNING generation, source_index, last_id, last_sub`
 	var task claim
 
 	err := h.db.WithTx(ctx, func(ctx context.Context, tx pg.Tx) error {
-		return tx.QueryRow(ctx, query, h.target.WriteKey()).Scan(&task.generation, &task.source, &task.id, &task.sub)
+		return tx.QueryRow(ctx, query, h.target.WriteKey()).Scan(&task.lease, &task.source, &task.id, &task.sub)
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return claim{}, worker.ErrNoTask
@@ -100,13 +96,13 @@ RETURNING generation, source_index, last_id, last_sub`
 
 // Recheck ownership inside every write transaction. A paused process must
 // never commit a stale replacement after a takeover, even on rollback.
-func (c claim) lock(ctx context.Context, tx pg.Tx) error {
+func (c claim) lock(ctx context.Context, tx pg.Tx, writer string) error {
 	const query = `
-SELECT generation FROM encryption_migration
-WHERE generation = $1 AND available_at > clock_timestamp()
+SELECT 1 FROM encryption_migration
+WHERE lease_id = $1 AND target = $2 AND available_at > clock_timestamp()
 FOR UPDATE`
 
-	if err := tx.QueryRow(ctx, query, c.generation).Scan(&c.generation); err != nil {
+	if err := tx.QueryRow(ctx, query, c.lease, writer).Scan(nil); err != nil {
 		return fmt.Errorf("cannot confirm encryption migration lease: %w", err)
 	}
 
@@ -155,7 +151,7 @@ func (h *handler) process(ctx context.Context, task claim) (Stats, bool, error) 
 	var done bool
 
 	err := h.db.WithTx(ctx, func(ctx context.Context, tx pg.Tx) error {
-		if err := task.lock(ctx, tx); err != nil {
+		if err := task.lock(ctx, tx, h.target.WriteKey()); err != nil {
 			return err
 		}
 
@@ -181,8 +177,9 @@ WHERE domain IN (SELECT domain FROM cached_certificates ORDER BY domain LIMIT $1
 		// Repeat passes catch CAS conflicts and writes behind the cursor.
 		const checkpoint = `
 UPDATE encryption_migration
-SET generation = generation + 1, source_index = $1, last_id = $2, last_sub = $3,
+SET lease_id = NULL, source_index = $1, last_id = $2, last_sub = $3,
     available_at = now() + CASE WHEN $4 THEN interval '2 minutes' ELSE interval '1 second' END,
+    last_pass_at = CASE WHEN $4 THEN now() ELSE last_pass_at END,
     updated_at = now()
 WHERE singleton`
 

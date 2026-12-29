@@ -39,6 +39,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -149,6 +150,13 @@ CREATE TEMP TABLE asana_webhook_handshakes (nonce text PRIMARY KEY, secret_ciphe
 	require.NoError(t, err)
 	exec(t, db, strings.ReplaceAll(string(schema), "CREATE TABLE", "CREATE TEMP TABLE"))
 
+	// An old worker's checkpoint is not an operator request.
+	exec(t, db, `UPDATE encryption_migration SET target = 'v2', generation = 1, source_index = 3`)
+
+	activation, err := coredata.Migrations.ReadFile("migrations/20261229T103804Z.sql")
+	require.NoError(t, err)
+	exec(t, db, string(activation))
+
 	return db
 }
 
@@ -187,6 +195,11 @@ func encoded(value string) string {
 	return base64.StdEncoding.EncodeToString([]byte("secret_ciphertext:" + value))
 }
 
+func startMigration(t *testing.T, db *pg.Client, target string) {
+	t.Helper()
+	exec(t, db, `INSERT INTO encryption_migration (target) VALUES ($1)`, target)
+}
+
 // Advance the database clock between claims rather than sleeping. Recreate
 // the handler for each page to exercise restart and replica handoff.
 func runPass(t *testing.T, db *pg.Client, target Keyring) (Stats, error) {
@@ -195,7 +208,7 @@ func runPass(t *testing.T, db *pg.Client, target Keyring) (Stats, error) {
 	var total Stats
 
 	for range 200 {
-		exec(t, db, `UPDATE encryption_migration SET available_at = '-infinity', updated_at = '-infinity'`)
+		exec(t, db, `UPDATE encryption_migration SET available_at = '-infinity'`)
 		h := handler{db: db, target: target}
 		task, err := h.Claim(t.Context())
 		require.NoError(t, err)
@@ -215,9 +228,97 @@ func runPass(t *testing.T, db *pg.Client, target Keyring) (Stats, error) {
 	return total, nil
 }
 
+func TestWorker_RequiresMatchingRequest(t *testing.T) {
+	t.Parallel()
+	db := database(t)
+	ctx := t.Context()
+	h := handler{db: db, target: &backend{writer: "v2"}}
+
+	check(t, db, `SELECT NOT EXISTS (SELECT FROM encryption_migration)`)
+
+	_, err := h.Claim(ctx)
+	require.ErrorIs(t, err, worker.ErrNoTask)
+
+	startMigration(t, db, "v1")
+	exec(t, db, `UPDATE encryption_migration SET available_at = '-infinity', updated_at = '-infinity'`)
+
+	_, err = h.Claim(ctx)
+	require.ErrorIs(t, err, worker.ErrNoTask)
+	check(t, db, `SELECT target = 'v1' AND updated_at = '-infinity' FROM encryption_migration`)
+
+	err = db.WithConn(ctx, func(ctx context.Context, conn pg.Querier) error {
+		_, err := conn.Exec(ctx, `INSERT INTO encryption_migration (target) VALUES ('v2')`)
+		return err
+	})
+
+	var duplicate *pgconn.PgError
+
+	require.ErrorAs(t, err, &duplicate)
+	assert.Equal(t, "23505", duplicate.Code)
+
+	exec(t, db, `DELETE FROM encryption_migration WHERE target = 'v1'`)
+	startMigration(t, db, "v2")
+	check(t, db, `SELECT source_index IS NULL AND updated_at IS NULL FROM encryption_migration`)
+
+	task, err := h.Claim(ctx)
+	require.NoError(t, err)
+	check(t, db, `SELECT lease_id IS NOT NULL AND available_at > now() FROM encryption_migration`)
+	require.NoError(t, h.Process(ctx, task))
+	check(t, db, `SELECT target = 'v2' AND source_index = 1 AND lease_id IS NULL AND last_pass_at IS NULL FROM encryption_migration`)
+}
+
+func TestWorker_DeleteAndReinsertFencesClaims(t *testing.T) {
+	t.Parallel()
+	db := database(t)
+	ctx := t.Context()
+	h := handler{db: db, target: &backend{writer: "v2"}}
+	exec(t, db, `INSERT INTO connectors VALUES ('a', 'ASANA', 'encrypted_connection:token', NULL)`)
+	startMigration(t, db, "v2")
+
+	stale, err := h.Claim(ctx)
+	require.NoError(t, err)
+
+	exec(t, db, `DELETE FROM encryption_migration WHERE target = 'v2'`)
+	require.Error(t, h.Process(ctx, stale))
+	_, err = h.Claim(ctx)
+	require.ErrorIs(t, err, worker.ErrNoTask)
+
+	startMigration(t, db, "v2")
+
+	current, err := h.Claim(ctx)
+	require.NoError(t, err)
+	require.Error(t, h.Process(ctx, stale))
+	check(t, db, `SELECT encrypted_connection = 'encrypted_connection:token' FROM connectors`)
+	require.NoError(t, h.Process(ctx, current))
+	check(t, db, `SELECT encrypted_connection = 'v2:encrypted_connection:token' FROM connectors`)
+}
+
+func TestWorker_StopFencesPurgeAndCheckpoint(t *testing.T) {
+	t.Parallel()
+	db := database(t)
+	ctx := t.Context()
+	h := handler{db: db, target: &backend{writer: "v2"}}
+	exec(t, db, `INSERT INTO cached_certificates VALUES ('example.org', 'sensitive')`)
+	exec(t, db, `INSERT INTO encryption_migration (target, source_index) VALUES ('v2', $1)`, len(sources))
+
+	stale, err := h.Claim(ctx)
+	require.NoError(t, err)
+	exec(t, db, `DELETE FROM encryption_migration WHERE target = 'v2'`)
+	startMigration(t, db, "v1")
+	other := handler{db: db, target: &backend{writer: "v1"}}
+	current, err := other.Claim(ctx)
+	require.NoError(t, err)
+	assert.Zero(t, current.source)
+	require.Error(t, h.Process(ctx, stale))
+	check(t, db, `SELECT COUNT(*) = 1 FROM cached_certificates`)
+	require.NoError(t, other.Process(ctx, current))
+	check(t, db, `SELECT target = 'v1' AND source_index = 1 FROM encryption_migration`)
+}
+
 func TestWorker_LeaseFencesExpiredClaims(t *testing.T) {
 	t.Parallel()
 	db := database(t)
+	startMigration(t, db, "v2")
 	ctx := t.Context()
 	exec(t, db, `INSERT INTO connectors VALUES ('a', 'ASANA', 'encrypted_connection:token', NULL)`)
 	h := handler{db: db, target: &backend{writer: "v2"}}
@@ -243,6 +344,7 @@ func TestWorker_LeaseFencesExpiredClaims(t *testing.T) {
 func TestWorker_BoundsAndResumes(t *testing.T) {
 	t.Parallel()
 	db := database(t)
+	startMigration(t, db, "v2")
 	exec(t, db, `INSERT INTO connectors SELECT i::text, 'ASANA', 'encrypted_connection:token', NULL FROM generate_series(1, 100) i`)
 	h := handler{db: db, target: &backend{writer: "v2"}}
 	task, err := h.Claim(t.Context())
@@ -326,8 +428,10 @@ func TestWorker_RotateAndRetireKeys(t *testing.T) {
 	for _, writer := range []string{"v2", "v3", "v4", "v1"} {
 		ring, err := cipher.NewKeyring(keys, writer, "v1", "")
 		require.NoError(t, err)
+		startMigration(t, db, writer)
 		stats, err := runPass(t, db, ring)
 		require.NoError(t, err)
+		exec(t, db, `DELETE FROM encryption_migration WHERE target = $1`, writer)
 		assert.Equal(t, Stats{Scanned: 1, Migrated: 1}, stats)
 
 		only, err := cipher.NewKeyring(map[string]cipher.Backend{writer: keys[writer]}, writer, "", "")
@@ -353,21 +457,24 @@ func TestWorker_PurgesLegacyPlaintextCacheInBatches(t *testing.T) {
 	target := &backend{writer: "v2"}
 
 	check(t, db, `SELECT COUNT(*) = $1 FROM cached_certificates`, batchSize+1)
-	exec(t, db, `UPDATE encryption_migration SET target = 'v2', source_index = $1`, len(sources)-1)
+	exec(t, db, `INSERT INTO encryption_migration (target, source_index) VALUES ('v2', $1)`, len(sources)-1)
 	h := handler{db: db, target: target}
 	task, err := h.Claim(t.Context())
 	require.NoError(t, err)
 	require.NoError(t, h.Process(t.Context(), task))
 	check(t, db, `SELECT COUNT(*) = 1 FROM cached_certificates`)
+	check(t, db, `SELECT last_pass_at IS NULL FROM encryption_migration`)
 
 	_, err = runPass(t, db, target)
 	require.NoError(t, err)
 	check(t, db, `SELECT COUNT(*) = 0 FROM cached_certificates`)
+	check(t, db, `SELECT source_index = 0 AND last_pass_at IS NOT NULL AND available_at > now() FROM encryption_migration`)
 }
 
 func TestWorker_MigrateAndRollBack(t *testing.T) {
 	t.Parallel()
 	db := database(t)
+	startMigration(t, db, "v2")
 	exec(
 		t,
 		db,
@@ -402,6 +509,8 @@ INSERT INTO asana_webhook_handshakes VALUES ('reserved', ''), ('active', 'secret
 	assert.Equal(t, Stats{Scanned: count}, stats)
 	assert.Equal(t, 2*count, target.decrypts, "skip values already marked with the writer")
 
+	exec(t, db, `DELETE FROM encryption_migration WHERE target = 'v2'`)
+	startMigration(t, db, "v1")
 	stats, err = runPass(t, db, &backend{writer: "v1"})
 	require.NoError(t, err)
 	assert.Equal(t, Stats{Scanned: count, Migrated: count}, stats)
@@ -414,6 +523,7 @@ INSERT INTO asana_webhook_handshakes VALUES ('reserved', ''), ('active', 'secret
 func TestRun_ConcurrentUpdates(t *testing.T) {
 	t.Parallel()
 	db := database(t)
+	startMigration(t, db, "v2")
 	exec(
 		t,
 		db,
@@ -457,6 +567,7 @@ func TestRun_ConcurrentUpdates(t *testing.T) {
 func TestRun_RejectCorruptReplacementAndResume(t *testing.T) {
 	t.Parallel()
 	db := database(t)
+	startMigration(t, db, "v2")
 	exec(t, db, `INSERT INTO certificates VALUES ('a', 'encrypted_ssl_private_key:first'), ('b', 'encrypted_ssl_private_key:sensitive')`)
 
 	target := &backend{writer: "v2", corrupt: "sensitive"}
@@ -475,6 +586,7 @@ func TestRun_RejectCorruptReplacementAndResume(t *testing.T) {
 func TestRun_RejectWrongWriterFormat(t *testing.T) {
 	t.Parallel()
 	db := database(t)
+	startMigration(t, db, "v2")
 	exec(t, db, `INSERT INTO certificates VALUES ('a', 'encrypted_ssl_private_key:old')`)
 	stats, err := runPass(t, db, &backend{writer: "v2", wrongKey: true})
 	require.Error(t, err)
@@ -485,6 +597,7 @@ func TestRun_RejectWrongWriterFormat(t *testing.T) {
 func TestRun_RejectInvalidAsanaSecret(t *testing.T) {
 	t.Parallel()
 	db := database(t)
+	startMigration(t, db, "v2")
 	exec(t, db, `INSERT INTO connectors VALUES ('a', 'ASANA', '', '{"webhooks":{"1":{"secret":"sensitive!"}}}')`)
 	_, err := runPass(t, db, &backend{writer: "v2"})
 	require.Error(t, err)

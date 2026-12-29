@@ -114,7 +114,6 @@ probo:
   #   # Or omit keys and use a pre-created Secret:
   #   # existingSecret: probo-encryption
   #   writeKey: v1
-  #   migrationTarget: "" # Set to v2 only after switching and draining writers.
   #   legacyKey: v1
   #   legacyKmsKey: "" # Only for pre-release unlabelled KMS data.
 

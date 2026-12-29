@@ -397,15 +397,15 @@ never both. The chart uses Secret references for `PROBOD_ENCRYPTION_KEY`,
 `PROBOD_ENCRYPTION_KEYS` (a JSON map of `{backend, key}` descriptors).
 The named configuration sets
 `PROBOD_ENCRYPTION_WRITE_KEY` and, when specified,
-`PROBOD_ENCRYPTION_MIGRATION_TARGET`, `PROBOD_ENCRYPTION_LEGACY_KEY` and
+`PROBOD_ENCRYPTION_LEGACY_KEY` and
 `PROBOD_ENCRYPTION_LEGACY_KMS_KEY` directly. Partial settings trigger
 bootstrap validation even when a config file already exists.
 
 Upgrade with the legacy encryption key first.
 Prepare every reader with both keys, then switch
-`writeKey` everywhere, keeping `migrationTarget` empty through both stages.
-Drain old writers before explicitly setting the matching target for bounded
-background backfill. Follow the
+`writeKey` everywhere, keeping the `encryption_migration` table empty.
+Drain old writers before [starting backfill in PostgreSQL](../../cmd/probod-bootstrap/README.md#control-backfill-in-postgresql).
+No Helm upgrade is needed to start or stop the worker's scans. Follow the
 [retirement checks](../../cmd/probod-bootstrap/README.md#before-retiring-a-reader)
 before removing any reader. Reverse the sequence to roll back. See the
 [chart examples and rollout steps](charts/probo/README.md#encryption-backends)
@@ -495,7 +495,6 @@ and [migration and IAM guide](../../cmd/probod-bootstrap/README.md).
 | probo.encryption.keys                                   | object  | `{}`                                               | Named descriptors: `local` with a base64-encoded 32-byte key or `aws-kms` with a full key ARN        |
 | probo.encryption.existingSecret                         | string  | `""`                                               | Secret containing `encryption-keys` instead of inline keys    |
 | probo.encryption.writeKey                               | string  | `""`                                               | Required key name for new writes when using named keys                                              |
-| probo.encryption.migrationTarget                        | string  | `""`                                               | Optional backfill target; must equal `writeKey` when set                                           |
 | probo.encryption.legacyKey                              | string  | `""`                                               | Reader for unlabelled local data; defaults to `v1` if `v1` is local                                 |
 | probo.encryption.legacyKmsKey                           | string  | `""`                                               | Reader for pre-release unlabelled KMS data only                                                    |
 | probo.oauth2.signingKey                                 | string  | `""`                                               | **REQUIRED** PEM private key for OAuth2 signing (set with --set-file)                                |

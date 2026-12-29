@@ -39,11 +39,10 @@ import (
 
 type (
 	EncryptionConfig struct {
-		Keys            map[string]KeyConfig `json:"keys"`
-		WriteKey        string               `json:"write-key"`
-		MigrationTarget string               `json:"migration-target,omitempty"`
-		LegacyKey       string               `json:"legacy-key,omitempty"`
-		LegacyKMSKey    string               `json:"legacy-kms-key,omitempty"`
+		Keys         map[string]KeyConfig `json:"keys"`
+		WriteKey     string               `json:"write-key"`
+		LegacyKey    string               `json:"legacy-key,omitempty"`
+		LegacyKMSKey string               `json:"legacy-kms-key,omitempty"`
 	}
 
 	KeyConfig struct {
@@ -108,10 +107,6 @@ func (c *Config) parseKeyring() (map[string]cipher.Backend, error) {
 
 	if _, ok := e.Keys[e.WriteKey]; !ok {
 		return nil, errors.New("PROBOD_ENCRYPTION_WRITE_KEY must name a configured key")
-	}
-
-	if e.MigrationTarget != "" && e.MigrationTarget != e.WriteKey {
-		return nil, errors.New("PROBOD_ENCRYPTION_MIGRATION_TARGET must match PROBOD_ENCRYPTION_WRITE_KEY")
 	}
 
 	legacy := e.legacyKey()
