@@ -658,7 +658,7 @@ INSERT INTO connectors (
 		return fmt.Errorf("cannot marshal connection: %w", err)
 	}
 
-	encryptedConnection, err := encryptionKey.Encrypt(ctx, "encrypted_connection", connection)
+	encryptedConnection, err := encryptionKey.Encrypt(ctx, cipher.FieldConnectorConnection, connection)
 	if err != nil {
 		return fmt.Errorf("cannot encrypt connection: %w", err)
 	}
@@ -834,7 +834,7 @@ WHERE
 		return fmt.Errorf("cannot marshal connection: %w", err)
 	}
 
-	encryptedConnection, err := encryptionKey.Encrypt(ctx, "encrypted_connection", connection)
+	encryptedConnection, err := encryptionKey.Encrypt(ctx, cipher.FieldConnectorConnection, connection)
 	if err != nil {
 		return fmt.Errorf("cannot encrypt connection: %w", err)
 	}
@@ -978,7 +978,7 @@ WHERE
 		return fmt.Errorf("cannot marshal connection: %w", err)
 	}
 
-	encryptedConnection, err := encryptionKey.Encrypt(ctx, "encrypted_connection", connection)
+	encryptedConnection, err := encryptionKey.Encrypt(ctx, cipher.FieldConnectorConnection, connection)
 	if err != nil {
 		return fmt.Errorf("cannot encrypt connection: %w", err)
 	}
@@ -1012,7 +1012,7 @@ func (c *Connector) DecryptConnection(ctx context.Context, encryptionKey cipher.
 		return nil
 	}
 
-	decryptedConnection, err := encryptionKey.Decrypt(ctx, "encrypted_connection", c.EncryptedConnection)
+	decryptedConnection, err := encryptionKey.Decrypt(ctx, cipher.FieldConnectorConnection, c.EncryptedConnection)
 	if err != nil {
 		return fmt.Errorf("cannot decrypt connection for %s: %w", c.Provider, err)
 	}

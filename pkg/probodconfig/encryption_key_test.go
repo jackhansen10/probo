@@ -226,12 +226,19 @@ func TestLoadEncryption_StartupProbe(t *testing.T) {
 				handler := http.HandlerFunc(
 					func(w http.ResponseWriter, r *http.Request) {
 						var req struct {
-							KeyID string `json:"KeyId"`
+							KeyID             string `json:"KeyId"`
+							EncryptionContext map[string]string
 						}
 						if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 							t.Error(err)
 							return
 						}
+
+						assert.Equal(t, "probod-data", req.EncryptionContext["purpose"])
+						assert.Equal(t, "kms.startup_probe", req.EncryptionContext["field"])
+						assert.Equal(t, "0", req.EncryptionContext["chunk"])
+						assert.Len(t, req.EncryptionContext["header"], 58)
+						assert.Len(t, req.EncryptionContext, 4)
 
 						switch req.KeyID {
 						case missingARN:

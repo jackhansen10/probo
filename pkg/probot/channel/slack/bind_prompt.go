@@ -81,7 +81,7 @@ func (s *BindPromptService) RememberResponseURL(
 		return fmt.Errorf("cannot normalize Slack response URL: %w", err)
 	}
 
-	encrypted, err := s.encryptionKey.Encrypt(ctx, "encrypted_response_url", []byte(normalized))
+	encrypted, err := s.encryptionKey.Encrypt(ctx, cipher.FieldSlackBindResponseURL, []byte(normalized))
 	if err != nil {
 		return fmt.Errorf("cannot encrypt Slack bind response URL: %w", err)
 	}
@@ -154,7 +154,7 @@ func (s *BindPromptService) BindingConfirmed(
 		return nil
 	}
 
-	plaintext, err := s.encryptionKey.Decrypt(ctx, "encrypted_response_url", callback.EncryptedResponseURL)
+	plaintext, err := s.encryptionKey.Decrypt(ctx, cipher.FieldSlackBindResponseURL, callback.EncryptedResponseURL)
 	if err != nil {
 		return fmt.Errorf("cannot decrypt Slack bind response URL: %w", err)
 	}

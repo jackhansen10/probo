@@ -442,7 +442,7 @@ func (h *webhookHandler) getSigningSecret(
 		}
 	}
 
-	plaintext, err := h.encryptionKey.Decrypt(ctx, "encrypted_signing_secret", encryptedSigningSecret)
+	plaintext, err := h.encryptionKey.Decrypt(ctx, cipher.FieldWebhookSigningSecret, encryptedSigningSecret)
 	if err != nil {
 		return "", fmt.Errorf("cannot decrypt signing secret: %w", err)
 	}

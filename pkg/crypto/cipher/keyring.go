@@ -81,11 +81,11 @@ func newKeyringHeader(id string, backend Backend) keyringHeader {
 }
 
 // KMS encryption context values are text, so encode the complete binary header.
-func (h keyringHeader) kmsPurpose(purpose string) string {
-	return hex.EncodeToString(h[:]) + ":" + purpose
+func (h keyringHeader) kmsField(fieldID FieldID) FieldID {
+	return FieldID(hex.EncodeToString(h[:])+":") + fieldID
 }
 
-// NewKeyring snapshots keys. Backends other than EncryptionKey must authenticate purpose.
+// NewKeyring snapshots keys. Backends other than EncryptionKey must authenticate the field ID.
 func NewKeyring(keys map[string]Backend, writeKey string) (*Keyring, error) {
 	k := &Keyring{keys: make(map[keyringHeader]Backend, len(keys))}
 	for id, backend := range keys {
@@ -127,9 +127,9 @@ func (k *Keyring) IsCurrent(data []byte) bool {
 	return len(data) > len(k.writer) && bytes.HasPrefix(data, k.writer[:])
 }
 
-func (k *Keyring) Encrypt(ctx context.Context, purpose string, data []byte) ([]byte, error) {
-	if purpose == "" || !utf8.ValidString(purpose) {
-		return nil, errors.New("invalid keyring purpose")
+func (k *Keyring) Encrypt(ctx context.Context, fieldID FieldID, data []byte) ([]byte, error) {
+	if fieldID == "" || !utf8.ValidString(string(fieldID)) {
+		return nil, errors.New("invalid keyring field ID")
 	}
 
 	backend := k.keys[k.writer]
@@ -139,9 +139,9 @@ func (k *Keyring) Encrypt(ctx context.Context, purpose string, data []byte) ([]b
 		err    error
 	)
 	if local, ok := backend.(EncryptionKey); ok {
-		sealed, err = encrypt(data, local, append(k.writer[:], purpose...))
+		sealed, err = encrypt(data, local, append(k.writer[:], fieldID...))
 	} else {
-		sealed, err = backend.Encrypt(ctx, k.writer.kmsPurpose(purpose), data)
+		sealed, err = backend.Encrypt(ctx, k.writer.kmsField(fieldID), data)
 	}
 
 	if err != nil {
@@ -151,7 +151,7 @@ func (k *Keyring) Encrypt(ctx context.Context, purpose string, data []byte) ([]b
 	return append(k.writer[:], sealed...), nil
 }
 
-func (k *Keyring) Decrypt(ctx context.Context, purpose string, data []byte) ([]byte, error) {
+func (k *Keyring) Decrypt(ctx context.Context, fieldID FieldID, data []byte) ([]byte, error) {
 	if !bytes.HasPrefix(data, []byte(keyringMagic)) {
 		local, ok := k.keys[originalLocalHeader].(EncryptionKey)
 		if !ok {
@@ -161,8 +161,8 @@ func (k *Keyring) Decrypt(ctx context.Context, purpose string, data []byte) ([]b
 		return Decrypt(data, local)
 	}
 
-	if len(data) <= len(k.writer) || purpose == "" || !utf8.ValidString(purpose) {
-		return nil, errors.New("invalid keyring header or purpose")
+	if len(data) <= len(k.writer) || fieldID == "" || !utf8.ValidString(string(fieldID)) {
+		return nil, errors.New("invalid keyring header or field ID")
 	}
 
 	header := keyringHeader(data)
@@ -174,8 +174,8 @@ func (k *Keyring) Decrypt(ctx context.Context, purpose string, data []byte) ([]b
 
 	sealed := data[len(header):]
 	if local, ok := backend.(EncryptionKey); ok {
-		return decrypt(sealed, local, append(header[:], purpose...))
+		return decrypt(sealed, local, append(header[:], fieldID...))
 	}
 
-	return backend.Decrypt(ctx, header.kmsPurpose(purpose), sealed)
+	return backend.Decrypt(ctx, header.kmsField(fieldID), sealed)
 }

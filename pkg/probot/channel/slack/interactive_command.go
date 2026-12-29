@@ -104,7 +104,7 @@ func (i *InteractiveCommandInbox) Enqueue(
 	ctx context.Context,
 	verifiedPayload []byte,
 ) (bool, error) {
-	encryptedPayload, err := i.encryptionKey.Encrypt(ctx, "encrypted_payload", verifiedPayload)
+	encryptedPayload, err := i.encryptionKey.Encrypt(ctx, cipher.FieldSlackInteractivePayload, verifiedPayload)
 	if err != nil {
 		return false, fmt.Errorf("cannot encrypt Slack interactive payload: %w", err)
 	}

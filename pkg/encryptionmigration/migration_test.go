@@ -54,7 +54,7 @@ const nextPrefix = "v2:"
 type backend struct {
 	writer    string
 	wrongKey  bool
-	onEncrypt func(string)
+	onEncrypt func(cipher.FieldID)
 	corrupt   string
 	decrypts  int
 }
@@ -65,9 +65,9 @@ func (b *backend) IsCurrent(data []byte) bool {
 	return bytes.HasPrefix(data, []byte(nextPrefix)) == (b.writer == "v2")
 }
 
-func (b *backend) Encrypt(_ context.Context, purpose string, data []byte) ([]byte, error) {
+func (b *backend) Encrypt(_ context.Context, fieldID cipher.FieldID, data []byte) ([]byte, error) {
 	if b.onEncrypt != nil {
-		b.onEncrypt(purpose)
+		b.onEncrypt(fieldID)
 	}
 
 	value := string(data)
@@ -75,7 +75,7 @@ func (b *backend) Encrypt(_ context.Context, purpose string, data []byte) ([]byt
 		value = "wrong plaintext"
 	}
 
-	result := purpose + ":" + value
+	result := string(fieldID) + ":" + value
 	if (b.writer == "v2") != b.wrongKey {
 		result = nextPrefix + result
 	}
@@ -83,10 +83,10 @@ func (b *backend) Encrypt(_ context.Context, purpose string, data []byte) ([]byt
 	return []byte(result), nil
 }
 
-func (b *backend) Decrypt(_ context.Context, purpose string, data []byte) ([]byte, error) {
+func (b *backend) Decrypt(_ context.Context, fieldID cipher.FieldID, data []byte) ([]byte, error) {
 	b.decrypts++
 
-	value, ok := bytes.CutPrefix(bytes.TrimPrefix(data, []byte(nextPrefix)), []byte(purpose+":"))
+	value, ok := bytes.CutPrefix(bytes.TrimPrefix(data, []byte(nextPrefix)), []byte(fieldID+":"))
 	if !ok {
 		return nil, fmt.Errorf("private error: %s", data)
 	}
@@ -187,7 +187,7 @@ func check(t *testing.T, db *pg.Client, query string, args ...any) {
 }
 
 func encoded(value string) string {
-	return base64.StdEncoding.EncodeToString([]byte("secret_ciphertext:" + value))
+	return base64.StdEncoding.EncodeToString([]byte("asana.webhook.secret:" + value))
 }
 
 func startMigration(t *testing.T, db *pg.Client, target string) {
@@ -267,7 +267,7 @@ func TestWorker_DeleteAndReinsertFencesClaims(t *testing.T) {
 	db := database(t)
 	ctx := t.Context()
 	h := handler{db: db, target: &backend{writer: "v2"}}
-	exec(t, db, `INSERT INTO connectors VALUES ('a', 'ASANA', 'encrypted_connection:token', NULL)`)
+	exec(t, db, `INSERT INTO connectors VALUES ('a', 'ASANA', 'connector.connection:token', NULL)`)
 	startMigration(t, db, "v2")
 
 	stale, err := h.Claim(ctx)
@@ -283,9 +283,9 @@ func TestWorker_DeleteAndReinsertFencesClaims(t *testing.T) {
 	current, err := h.Claim(ctx)
 	require.NoError(t, err)
 	require.Error(t, h.Process(ctx, stale))
-	check(t, db, `SELECT encrypted_connection = 'encrypted_connection:token' FROM connectors`)
+	check(t, db, `SELECT encrypted_connection = 'connector.connection:token' FROM connectors`)
 	require.NoError(t, h.Process(ctx, current))
-	check(t, db, `SELECT encrypted_connection = 'v2:encrypted_connection:token' FROM connectors`)
+	check(t, db, `SELECT encrypted_connection = 'v2:connector.connection:token' FROM connectors`)
 }
 
 func TestWorker_StopFencesPurgeAndCheckpoint(t *testing.T) {
@@ -315,7 +315,7 @@ func TestWorker_LeaseFencesExpiredClaims(t *testing.T) {
 	db := database(t)
 	startMigration(t, db, "v2")
 	ctx := t.Context()
-	exec(t, db, `INSERT INTO connectors VALUES ('a', 'ASANA', 'encrypted_connection:token', NULL)`)
+	exec(t, db, `INSERT INTO connectors VALUES ('a', 'ASANA', 'connector.connection:token', NULL)`)
 	h := handler{db: db, target: &backend{writer: "v2"}}
 	stale, err := h.Claim(ctx)
 	require.NoError(t, err)
@@ -328,9 +328,9 @@ func TestWorker_LeaseFencesExpiredClaims(t *testing.T) {
 	current, err := h.Claim(ctx)
 	require.NoError(t, err)
 	require.Error(t, h.Process(ctx, stale))
-	check(t, db, `SELECT encrypted_connection = 'encrypted_connection:token' FROM connectors`)
+	check(t, db, `SELECT encrypted_connection = 'connector.connection:token' FROM connectors`)
 	require.NoError(t, h.Process(ctx, current))
-	check(t, db, `SELECT encrypted_connection = 'v2:encrypted_connection:token' FROM connectors`)
+	check(t, db, `SELECT encrypted_connection = 'v2:connector.connection:token' FROM connectors`)
 
 	_, err = h.Claim(ctx)
 	assert.ErrorIs(t, err, worker.ErrNoTask)
@@ -340,12 +340,12 @@ func TestWorker_BoundsAndResumes(t *testing.T) {
 	t.Parallel()
 	db := database(t)
 	startMigration(t, db, "v2")
-	exec(t, db, `INSERT INTO connectors SELECT i::text, 'ASANA', 'encrypted_connection:token', NULL FROM generate_series(1, 100) i`)
+	exec(t, db, `INSERT INTO connectors SELECT i::text, 'ASANA', 'connector.connection:token', NULL FROM generate_series(1, 100) i`)
 	h := handler{db: db, target: &backend{writer: "v2"}}
 	task, err := h.Claim(t.Context())
 	require.NoError(t, err)
 	require.NoError(t, h.Process(t.Context(), task))
-	check(t, db, `SELECT count(*) = $1 FROM connectors WHERE encrypted_connection = 'v2:encrypted_connection:token'`, batchSize)
+	check(t, db, `SELECT count(*) = $1 FROM connectors WHERE encrypted_connection = 'v2:connector.connection:token'`, batchSize)
 	stats, err := runPass(t, db, h.target)
 	require.NoError(t, err)
 	assert.Equal(t, 100-batchSize, stats.Scanned)
@@ -438,7 +438,7 @@ func TestWorker_RotateAndRetireKeys(t *testing.T) {
 			return conn.QueryRow(ctx, `SELECT encrypted_payload FROM slackbot_interactive_commands`).Scan(&sealed)
 		}))
 		assert.True(t, only.IsCurrent(sealed))
-		got, err := only.Decrypt(ctx, "encrypted_payload", sealed)
+		got, err := only.Decrypt(ctx, cipher.FieldSlackInteractivePayload, sealed)
 		require.NoError(t, err)
 		assert.Equal(t, plain, got)
 	}
@@ -466,6 +466,30 @@ func TestWorker_PurgesLegacyPlaintextCacheInBatches(t *testing.T) {
 	check(t, db, `SELECT source_index = 0 AND last_pass_at IS NOT NULL AND available_at > now() FROM encryption_migration`)
 }
 
+func TestSources_FieldIDs(t *testing.T) {
+	t.Parallel()
+
+	// The cursor persists the source index. Field IDs authenticate the data
+	// independently of the SQL names, including both copies of Asana secrets.
+	want := []struct{ name, fieldID string }{
+		{"connectors.encrypted_connection", "connector.connection"},
+		{"certificates.encrypted_ssl_private_key", "certificate.private_key"},
+		{"webhook_subscriptions.encrypted_signing_secret", "webhook.signing_secret"},
+		{"slackbot_installations.encrypted_access_token", "slack.installation.access_token"},
+		{"slackbot_installations.encrypted_refresh_token", "slack.installation.refresh_token"},
+		{"slackbot_bind_callbacks.encrypted_response_url", "slack.bind.response_url"},
+		{"slackbot_interactive_commands.encrypted_payload", "slack.interactive_command.payload"},
+		{"asana_webhook_handshakes.secret_ciphertext", "asana.webhook.secret"},
+		{"connectors.settings.webhooks.secret", "asana.webhook.secret"},
+	}
+	require.Len(t, sources, len(want))
+
+	for i, src := range sources {
+		assert.Equal(t, want[i].name, src.name)
+		assert.Equal(t, want[i].fieldID, string(src.fieldID), src.name)
+	}
+}
+
 func TestWorker_MigrateAndRollBack(t *testing.T) {
 	t.Parallel()
 	db := database(t)
@@ -475,13 +499,13 @@ func TestWorker_MigrateAndRollBack(t *testing.T) {
 		db,
 		`
 INSERT INTO connectors VALUES ('other', 'SLACK', '', '{"webhooks":{"42":{"secret":"not base64"}}}');
-INSERT INTO certificates VALUES ('a', NULL), ('b', 'encrypted_ssl_private_key:key');
-INSERT INTO webhook_subscriptions VALUES ('a', 'encrypted_signing_secret:signature');
-INSERT INTO slackbot_installations VALUES ('a', 'encrypted_access_token:first', NULL), ('b', 'encrypted_access_token:second', 'encrypted_refresh_token:refresh');
-INSERT INTO slackbot_bind_callbacks SELECT 'team', i::text, 'encrypted_response_url:url' FROM generate_series(1, 257) AS i;
-INSERT INTO slackbot_bind_callbacks VALUES ('team2', '1', 'encrypted_response_url:another');
-INSERT INTO slackbot_interactive_commands VALUES ('a', 'encrypted_payload:payload');
-INSERT INTO asana_webhook_handshakes VALUES ('reserved', ''), ('active', 'secret_ciphertext:handshake');`,
+INSERT INTO certificates VALUES ('a', NULL), ('b', 'certificate.private_key:key');
+INSERT INTO webhook_subscriptions VALUES ('a', 'webhook.signing_secret:signature');
+INSERT INTO slackbot_installations VALUES ('a', 'slack.installation.access_token:first', NULL), ('b', 'slack.installation.access_token:second', 'slack.installation.refresh_token:refresh');
+INSERT INTO slackbot_bind_callbacks SELECT 'team', i::text, 'slack.bind.response_url:url' FROM generate_series(1, 257) AS i;
+INSERT INTO slackbot_bind_callbacks VALUES ('team2', '1', 'slack.bind.response_url:another');
+INSERT INTO slackbot_interactive_commands VALUES ('a', 'slack.interactive_command.payload:payload');
+INSERT INTO asana_webhook_handshakes VALUES ('reserved', ''), ('active', 'asana.webhook.secret:handshake');`,
 	)
 
 	settings := fmt.Sprintf(
@@ -489,7 +513,7 @@ INSERT INTO asana_webhook_handshakes VALUES ('reserved', ''), ('active', 'secret
 		encoded("one"),
 		encoded("two"),
 	)
-	exec(t, db, `INSERT INTO connectors VALUES ('a', 'ASANA', 'encrypted_connection:token', $1)`, settings)
+	exec(t, db, `INSERT INTO connectors VALUES ('a', 'ASANA', 'connector.connection:token', $1)`, settings)
 
 	const count = 268
 
@@ -509,10 +533,10 @@ INSERT INTO asana_webhook_handshakes VALUES ('reserved', ''), ('active', 'secret
 	stats, err = runPass(t, db, &backend{writer: "v1"})
 	require.NoError(t, err)
 	assert.Equal(t, Stats{Scanned: count, Migrated: count}, stats)
-	check(t, db, `SELECT settings = $1::jsonb AND encrypted_connection = 'encrypted_connection:token' FROM connectors WHERE id='a'`, settings)
+	check(t, db, `SELECT settings = $1::jsonb AND encrypted_connection = 'connector.connection:token' FROM connectors WHERE id='a'`, settings)
 	check(t, db, `SELECT encrypted_refresh_token IS NULL FROM slackbot_installations WHERE id='a'`)
 	check(t, db, `SELECT secret_ciphertext = '' FROM asana_webhook_handshakes WHERE nonce='reserved'`)
-	check(t, db, `SELECT encrypted_response_url = 'encrypted_response_url:another' FROM slackbot_bind_callbacks WHERE team_id='team2'`)
+	check(t, db, `SELECT encrypted_response_url = 'slack.bind.response_url:another' FROM slackbot_bind_callbacks WHERE team_id='team2'`)
 }
 
 func TestRun_ConcurrentUpdates(t *testing.T) {
@@ -522,17 +546,17 @@ func TestRun_ConcurrentUpdates(t *testing.T) {
 	exec(
 		t,
 		db,
-		`INSERT INTO connectors VALUES ('a', 'ASANA', 'encrypted_connection:old', $1)`,
+		`INSERT INTO connectors VALUES ('a', 'ASANA', 'connector.connection:old', $1)`,
 		fmt.Sprintf(`{"webhooks":{"1":{"secret":"%s"},"2":{"secret":"%s"}}}`, encoded("old"), encoded("unchanged")),
 	)
 
 	target := &backend{
 		writer: "v2",
-		onEncrypt: func(purpose string) {
-			switch purpose {
-			case "encrypted_connection":
-				exec(t, db, `UPDATE connectors SET encrypted_connection = 'encrypted_connection:new'`)
-			case "secret_ciphertext":
+		onEncrypt: func(fieldID cipher.FieldID) {
+			switch fieldID {
+			case cipher.FieldConnectorConnection:
+				exec(t, db, `UPDATE connectors SET encrypted_connection = 'connector.connection:new'`)
+			case cipher.FieldAsanaWebhookSecret:
 				exec(
 					t,
 					db,
@@ -548,7 +572,7 @@ func TestRun_ConcurrentUpdates(t *testing.T) {
 	check(
 		t,
 		db,
-		`SELECT encrypted_connection = 'encrypted_connection:new' AND settings->>'concurrent' = 'true' AND settings#>>'{webhooks,1,secret}' = $1 FROM connectors`,
+		`SELECT encrypted_connection = 'connector.connection:new' AND settings->>'concurrent' = 'true' AND settings#>>'{webhooks,1,secret}' = $1 FROM connectors`,
 		encoded("new"),
 	)
 
@@ -556,21 +580,21 @@ func TestRun_ConcurrentUpdates(t *testing.T) {
 	stats, err = runPass(t, db, target)
 	require.NoError(t, err)
 	assert.Equal(t, Stats{Scanned: 3, Migrated: 2}, stats)
-	check(t, db, `SELECT encrypted_connection = 'v2:encrypted_connection:new' FROM connectors`)
+	check(t, db, `SELECT encrypted_connection = 'v2:connector.connection:new' FROM connectors`)
 }
 
 func TestRun_RejectCorruptReplacementAndResume(t *testing.T) {
 	t.Parallel()
 	db := database(t)
 	startMigration(t, db, "v2")
-	exec(t, db, `INSERT INTO certificates VALUES ('a', 'encrypted_ssl_private_key:first'), ('b', 'encrypted_ssl_private_key:sensitive')`)
+	exec(t, db, `INSERT INTO certificates VALUES ('a', 'certificate.private_key:first'), ('b', 'certificate.private_key:sensitive')`)
 
 	target := &backend{writer: "v2", corrupt: "sensitive"}
 	stats, err := runPass(t, db, target)
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "sensitive")
 	assert.Equal(t, Stats{Scanned: 2, Migrated: 1}, stats)
-	check(t, db, `SELECT encrypted_ssl_private_key = 'encrypted_ssl_private_key:sensitive' FROM certificates WHERE id='b'`)
+	check(t, db, `SELECT encrypted_ssl_private_key = 'certificate.private_key:sensitive' FROM certificates WHERE id='b'`)
 
 	target.corrupt = ""
 	stats, err = runPass(t, db, target)
@@ -582,11 +606,11 @@ func TestRun_RejectWrongWriterFormat(t *testing.T) {
 	t.Parallel()
 	db := database(t)
 	startMigration(t, db, "v2")
-	exec(t, db, `INSERT INTO certificates VALUES ('a', 'encrypted_ssl_private_key:old')`)
+	exec(t, db, `INSERT INTO certificates VALUES ('a', 'certificate.private_key:old')`)
 	stats, err := runPass(t, db, &backend{writer: "v2", wrongKey: true})
 	require.Error(t, err)
 	assert.Equal(t, Stats{Scanned: 1}, stats)
-	check(t, db, `SELECT encrypted_ssl_private_key = 'encrypted_ssl_private_key:old' FROM certificates`)
+	check(t, db, `SELECT encrypted_ssl_private_key = 'certificate.private_key:old' FROM certificates`)
 }
 
 func TestRun_RejectInvalidAsanaSecret(t *testing.T) {

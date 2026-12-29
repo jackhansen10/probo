@@ -33,11 +33,11 @@ import (
 )
 
 type (
-	// Backend encrypts and decrypts application values. The purpose must be
+	// Backend encrypts and decrypts application values. The field ID must be
 	// stable across the write, read and any migration of a given field.
 	Backend interface {
-		Encrypt(ctx context.Context, purpose string, plaintext []byte) ([]byte, error)
-		Decrypt(ctx context.Context, purpose string, ciphertext []byte) ([]byte, error)
+		Encrypt(ctx context.Context, fieldID FieldID, plaintext []byte) ([]byte, error)
+		Decrypt(ctx context.Context, fieldID FieldID, ciphertext []byte) ([]byte, error)
 	}
 
 	EncryptionKey [32]byte
@@ -49,16 +49,16 @@ var (
 	_ Backend = (*Keyring)(nil)
 )
 
-func (k EncryptionKey) Encrypt(_ context.Context, _ string, data []byte) ([]byte, error) {
+func (k EncryptionKey) Encrypt(_ context.Context, _ FieldID, data []byte) ([]byte, error) {
 	return Encrypt(data, k)
 }
 
-func (k EncryptionKey) Decrypt(ctx context.Context, purpose string, data []byte) ([]byte, error) {
+func (k EncryptionKey) Decrypt(ctx context.Context, fieldID FieldID, data []byte) ([]byte, error) {
 	// Upgraded replicas still configured with PROBOD_ENCRYPTION_KEY write
 	// the old format, but must read named v1 writes during reader rollout.
 	if bytes.HasPrefix(data, []byte(keyringMagic)) {
 		reader := Keyring{keys: map[keyringHeader]Backend{originalLocalHeader: k}}
-		return reader.Decrypt(ctx, purpose, data)
+		return reader.Decrypt(ctx, fieldID, data)
 	}
 
 	return Decrypt(data, k)

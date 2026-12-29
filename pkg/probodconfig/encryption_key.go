@@ -198,12 +198,12 @@ func newKMSBackend(ctx context.Context, keyARN string) (*cipher.KMS, error) {
 	remote := cipher.NewKMS(kmsClient, keyARN)
 	probe := []byte("probod startup")
 
-	ciphertext, err := remote.Encrypt(ctx, "startup", probe)
+	ciphertext, err := remote.Encrypt(ctx, cipher.FieldKMSStartupProbe, probe)
 	if err != nil {
 		return nil, fmt.Errorf("cannot verify KMS encryption access: %w", err)
 	}
 
-	got, err := remote.Decrypt(ctx, "startup", ciphertext)
+	got, err := remote.Decrypt(ctx, cipher.FieldKMSStartupProbe, ciphertext)
 	if err != nil {
 		return nil, fmt.Errorf("cannot verify KMS decryption access: %w", err)
 	}

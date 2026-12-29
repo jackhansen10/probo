@@ -32,25 +32,26 @@ import (
 	"go.gearno.de/kit/pg"
 	"go.probo.inc/probo/internal/test"
 	"go.probo.inc/probo/pkg/coredata"
+	"go.probo.inc/probo/pkg/crypto/cipher"
 	"go.probo.inc/probo/pkg/gid"
 )
 
 type unavailableBackend struct {
 	t       *testing.T
-	purpose string
+	fieldID cipher.FieldID
 }
 
-func (b unavailableBackend) Encrypt(ctx context.Context, purpose string, data []byte) ([]byte, error) {
+func (b unavailableBackend) Encrypt(ctx context.Context, fieldID cipher.FieldID, data []byte) ([]byte, error) {
 	assert.Same(b.t, b.t.Context(), ctx)
-	assert.Equal(b.t, b.purpose, purpose)
+	assert.Equal(b.t, b.fieldID, fieldID)
 	assert.Equal(b.t, []byte("secret"), data)
 
 	return nil, context.DeadlineExceeded
 }
 
-func (b unavailableBackend) Decrypt(ctx context.Context, purpose string, data []byte) ([]byte, error) {
+func (b unavailableBackend) Decrypt(ctx context.Context, fieldID cipher.FieldID, data []byte) ([]byte, error) {
 	assert.Same(b.t, b.t.Context(), ctx)
-	assert.Equal(b.t, b.purpose, purpose)
+	assert.Equal(b.t, b.fieldID, fieldID)
 	assert.Equal(b.t, []byte("sealed"), data)
 
 	return nil, context.DeadlineExceeded
@@ -59,7 +60,7 @@ func (b unavailableBackend) Decrypt(ctx context.Context, purpose string, data []
 func TestAsanaHookSecret_BackendFailure(t *testing.T) {
 	t.Parallel()
 
-	svc := &Service{encryptionKey: unavailableBackend{t: t, purpose: "secret_ciphertext"}}
+	svc := &Service{encryptionKey: unavailableBackend{t: t, fieldID: cipher.FieldAsanaWebhookSecret}}
 	err := svc.StoreAsanaHookSecret(t.Context(), gid.Nil, "nonce", "secret")
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 
@@ -67,6 +68,42 @@ func TestAsanaHookSecret_BackendFailure(t *testing.T) {
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.NotErrorIs(t, err, coredata.ErrResourceNotFound)
 	assert.Empty(t, secret)
+}
+
+func TestAsanaHookSecret_HandshakeAndSettingsShareField(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	db := test.PGClient(t)
+	ring, err := cipher.NewKeyring(map[string]cipher.Backend{"v2": cipher.EncryptionKey{1}}, "v2")
+	require.NoError(t, err)
+
+	svc := &Service{pg: db, encryptionKey: ring}
+	id := gid.New(gid.NewTenantID(), coredata.ConnectorEntityType)
+	handshake := coredata.AsanaWebhookHandshake{
+		Nonce:            id.String(),
+		ConnectorID:      id,
+		SecretCiphertext: []byte{},
+		CreatedAt:        time.Now(),
+	}
+	require.NoError(t, db.WithConn(ctx, handshake.Insert))
+	t.Cleanup(func() {
+		assert.NoError(t, db.WithConn(context.Background(), handshake.Delete))
+	})
+
+	require.NoError(t, svc.StoreAsanaHookSecret(ctx, id, handshake.Nonce, "secret"))
+	got, err := svc.AsanaHookSecret(ctx, id, handshake.Nonce)
+	require.NoError(t, err)
+	assert.Equal(t, "secret", got)
+
+	require.NoError(t, db.WithTx(ctx, handshake.Consume))
+	plain, err := ring.Decrypt(ctx, "asana.webhook.secret", handshake.SecretCiphertext)
+	require.NoError(t, err)
+	assert.Equal(t, "secret", string(plain))
+
+	got, err = svc.openAsanaSecret(ctx, base64.StdEncoding.EncodeToString(handshake.SecretCiphertext))
+	require.NoError(t, err)
+	assert.Equal(t, "secret", got)
 }
 
 func TestAsanaHookSecret_ConsumeFollowsMigrationAndRollsBack(t *testing.T) {
@@ -112,7 +149,7 @@ func TestAsanaHookSecret_ConsumeFollowsMigrationAndRollsBack(t *testing.T) {
 func TestAsanaAccountsFromConnectors_PreservesDecryptionFailure(t *testing.T) {
 	t.Parallel()
 
-	svc := &Service{encryptionKey: unavailableBackend{t: t, purpose: "encrypted_connection"}}
+	svc := &Service{encryptionKey: unavailableBackend{t: t, fieldID: cipher.FieldConnectorConnection}}
 	accounts, err := svc.asanaAccountsFromConnectors(
 		t.Context(),
 		coredata.NewNoScope(),

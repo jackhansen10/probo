@@ -37,7 +37,7 @@ func TestLoadEncryption_RollingReaderPreparation(t *testing.T) {
 	require.NoError(t, err)
 
 	plain := []byte("oauth")
-	original, err := upgraded.Encrypt(ctx, "encrypted_connection", plain)
+	original, err := upgraded.Encrypt(ctx, cipher.FieldConnectorConnection, plain)
 	require.NoError(t, err)
 	// Old binaries must still be able to read the first rollout's output.
 	got, err := cipher.Decrypt(original, cipher.EncryptionKey{})
@@ -56,15 +56,15 @@ func TestLoadEncryption_RollingReaderPreparation(t *testing.T) {
 	}
 	ring, err := prepared.LoadEncryption(ctx)
 	require.NoError(t, err)
-	got, err = ring.Decrypt(ctx, "encrypted_connection", original)
+	got, err = ring.Decrypt(ctx, cipher.FieldConnectorConnection, original)
 	require.NoError(t, err)
 	assert.Equal(t, plain, got)
-	tagged, err := ring.Encrypt(ctx, "encrypted_connection", plain)
+	tagged, err := ring.Encrypt(ctx, cipher.FieldConnectorConnection, plain)
 	require.NoError(t, err)
-	got, err = upgraded.Decrypt(ctx, "encrypted_connection", tagged)
+	got, err = upgraded.Decrypt(ctx, cipher.FieldConnectorConnection, tagged)
 	require.NoError(t, err)
 	assert.Equal(t, plain, got)
 
-	_, err = upgraded.Decrypt(ctx, "encrypted_payload", tagged)
+	_, err = upgraded.Decrypt(ctx, cipher.FieldSlackInteractivePayload, tagged)
 	assert.Error(t, err)
 }

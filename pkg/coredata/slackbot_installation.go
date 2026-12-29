@@ -455,7 +455,7 @@ func (s *SlackbotInstallation) DecryptCredentials(
 	ctx context.Context,
 	encryptionKey cipher.Backend,
 ) (SlackbotInstallationCredentials, error) {
-	accessToken, err := encryptionKey.Decrypt(ctx, "encrypted_access_token", s.EncryptedAccessToken)
+	accessToken, err := encryptionKey.Decrypt(ctx, cipher.FieldSlackAccessToken, s.EncryptedAccessToken)
 	if err != nil {
 		return SlackbotInstallationCredentials{}, fmt.Errorf("cannot decrypt Slackbot access token: %w", err)
 	}
@@ -463,7 +463,7 @@ func (s *SlackbotInstallation) DecryptCredentials(
 	credentials := SlackbotInstallationCredentials{AccessToken: string(accessToken)}
 
 	if len(s.EncryptedRefreshToken) > 0 {
-		refreshToken, err := encryptionKey.Decrypt(ctx, "encrypted_refresh_token", s.EncryptedRefreshToken)
+		refreshToken, err := encryptionKey.Decrypt(ctx, cipher.FieldSlackRefreshToken, s.EncryptedRefreshToken)
 		if err != nil {
 			return SlackbotInstallationCredentials{}, fmt.Errorf("cannot decrypt Slackbot refresh token: %w", err)
 		}
@@ -519,14 +519,14 @@ func encryptSlackbotInstallationCredentials(
 	encryptionKey cipher.Backend,
 	credentials SlackbotInstallationCredentials,
 ) ([]byte, []byte, error) {
-	encryptedAccessToken, err := encryptionKey.Encrypt(ctx, "encrypted_access_token", []byte(credentials.AccessToken))
+	encryptedAccessToken, err := encryptionKey.Encrypt(ctx, cipher.FieldSlackAccessToken, []byte(credentials.AccessToken))
 	if err != nil {
 		return nil, nil, fmt.Errorf("cannot encrypt access token: %w", err)
 	}
 
 	var encryptedRefreshToken []byte
 	if credentials.RefreshToken != nil {
-		encryptedRefreshToken, err = encryptionKey.Encrypt(ctx, "encrypted_refresh_token", []byte(*credentials.RefreshToken))
+		encryptedRefreshToken, err = encryptionKey.Encrypt(ctx, cipher.FieldSlackRefreshToken, []byte(*credentials.RefreshToken))
 		if err != nil {
 			return nil, nil, fmt.Errorf("cannot encrypt refresh token: %w", err)
 		}

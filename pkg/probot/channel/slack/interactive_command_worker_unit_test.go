@@ -304,7 +304,7 @@ func encryptedInteractiveCommandWithPayload(
 	t.Helper()
 
 	key := cipher.EncryptionKey{1, 2, 3}
-	encrypted, err := key.Encrypt(t.Context(), "encrypted_payload", []byte(raw))
+	encrypted, err := key.Encrypt(t.Context(), cipher.FieldSlackInteractivePayload, []byte(raw))
 	require.NoError(t, err)
 
 	return coredata.SlackbotInteractiveCommand{

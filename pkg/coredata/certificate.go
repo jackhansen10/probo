@@ -76,7 +76,7 @@ func (c *Certificate) DecryptPrivateKey(ctx context.Context, encryptionKey ciphe
 		return nil, nil
 	}
 
-	decrypted, err := encryptionKey.Decrypt(ctx, "encrypted_ssl_private_key", c.EncryptedSSLPrivateKey)
+	decrypted, err := encryptionKey.Decrypt(ctx, cipher.FieldCertificatePrivateKey, c.EncryptedSSLPrivateKey)
 	if err != nil {
 		return nil, fmt.Errorf("cannot decrypt SSL private key: %w", err)
 	}
@@ -90,7 +90,7 @@ func (c *Certificate) EncryptPrivateKey(ctx context.Context, privateKeyPEM []byt
 		return nil
 	}
 
-	encrypted, err := encryptionKey.Encrypt(ctx, "encrypted_ssl_private_key", privateKeyPEM)
+	encrypted, err := encryptionKey.Encrypt(ctx, cipher.FieldCertificatePrivateKey, privateKeyPEM)
 	if err != nil {
 		return fmt.Errorf("cannot encrypt SSL private key: %w", err)
 	}

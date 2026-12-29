@@ -51,7 +51,7 @@ type (
 
 	source struct {
 		name       string
-		purpose    string
+		fieldID    cipher.FieldID
 		selectSQL  string
 		updateSQL  string
 		jsonSecret bool
@@ -72,26 +72,26 @@ type (
 	}
 )
 
-func column(table, key, subkey, purpose string, allowEmpty bool) source {
+func column(table, key, subkey, columnName string, fieldID cipher.FieldID, allowEmpty bool) source {
 	if subkey == "" {
 		subkey = "''::text"
 	}
 
 	return source{
-		name:       table + "." + purpose,
-		purpose:    purpose,
+		name:       table + "." + columnName,
+		fieldID:    fieldID,
 		allowEmpty: allowEmpty,
 		selectSQL: fmt.Sprintf(
 			`SELECT %s AS id, %s AS sub, %s AS data FROM %s`,
 			key,
 			subkey,
-			purpose,
+			columnName,
 			table,
 		),
 		updateSQL: fmt.Sprintf(
 			`UPDATE %[1]s SET %[2]s = @new WHERE (%[3]s, %[4]s) = (@id, @sub) AND %[2]s = @old`,
 			table,
-			purpose,
+			columnName,
 			key,
 			subkey,
 		),
@@ -99,17 +99,17 @@ func column(table, key, subkey, purpose string, allowEmpty bool) source {
 }
 
 var sources = []source{
-	column("connectors", "id", "", "encrypted_connection", true),
-	column("certificates", "id", "", "encrypted_ssl_private_key", true),
-	column("webhook_subscriptions", "id", "", "encrypted_signing_secret", false),
-	column("slackbot_installations", "id", "", "encrypted_access_token", false),
-	column("slackbot_installations", "id", "", "encrypted_refresh_token", true),
-	column("slackbot_bind_callbacks", "team_id", "user_id", "encrypted_response_url", false),
-	column("slackbot_interactive_commands", "id", "", "encrypted_payload", false),
-	column("asana_webhook_handshakes", "nonce", "", "secret_ciphertext", true),
+	column("connectors", "id", "", "encrypted_connection", cipher.FieldConnectorConnection, true),
+	column("certificates", "id", "", "encrypted_ssl_private_key", cipher.FieldCertificatePrivateKey, true),
+	column("webhook_subscriptions", "id", "", "encrypted_signing_secret", cipher.FieldWebhookSigningSecret, false),
+	column("slackbot_installations", "id", "", "encrypted_access_token", cipher.FieldSlackAccessToken, false),
+	column("slackbot_installations", "id", "", "encrypted_refresh_token", cipher.FieldSlackRefreshToken, true),
+	column("slackbot_bind_callbacks", "team_id", "user_id", "encrypted_response_url", cipher.FieldSlackBindResponseURL, false),
+	column("slackbot_interactive_commands", "id", "", "encrypted_payload", cipher.FieldSlackInteractivePayload, false),
+	column("asana_webhook_handshakes", "nonce", "", "secret_ciphertext", cipher.FieldAsanaWebhookSecret, true),
 	{
 		name:       "connectors.settings.webhooks.secret",
-		purpose:    "secret_ciphertext",
+		fieldID:    cipher.FieldAsanaWebhookSecret,
 		jsonSecret: true,
 		selectSQL: `
 SELECT id, hook.key AS sub, hook.value -> 'secret' AS data
@@ -195,13 +195,13 @@ func (m *migration) process(ctx context.Context, src source, row record) error {
 		return nil
 	}
 
-	plain, err := m.target.Decrypt(ctx, src.purpose, data)
+	plain, err := m.target.Decrypt(ctx, src.fieldID, data)
 	if err != nil {
 		return errors.New("cannot decrypt stored value")
 	}
 	defer clear(plain)
 
-	next, err := m.target.Encrypt(ctx, src.purpose, plain)
+	next, err := m.target.Encrypt(ctx, src.fieldID, plain)
 	if err != nil {
 		return errors.New("cannot encrypt replacement")
 	}
@@ -210,7 +210,7 @@ func (m *migration) process(ctx context.Context, src source, row record) error {
 		return errors.New("cannot migrate to unexpected ciphertext format")
 	}
 
-	verified, err := m.target.Decrypt(ctx, src.purpose, next)
+	verified, err := m.target.Decrypt(ctx, src.fieldID, next)
 	defer clear(verified)
 
 	if err != nil || !bytes.Equal(plain, verified) {

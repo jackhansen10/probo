@@ -201,7 +201,7 @@ func (h *interactiveCommandHandler) dispatch(
 	ctx context.Context,
 	command *coredata.SlackbotInteractiveCommand,
 ) error {
-	raw, err := h.encryptionKey.Decrypt(ctx, "encrypted_payload", command.EncryptedPayload)
+	raw, err := h.encryptionKey.Decrypt(ctx, cipher.FieldSlackInteractivePayload, command.EncryptedPayload)
 	if err != nil {
 		return fmt.Errorf("cannot decrypt command payload: %w", err)
 	}

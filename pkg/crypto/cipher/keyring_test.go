@@ -36,11 +36,11 @@ import (
 
 type recordingBackend struct {
 	cipher.Backend
-	purposes []string
+	fields []cipher.FieldID
 }
 
-func (b *recordingBackend) Decrypt(_ context.Context, purpose string, data []byte) ([]byte, error) {
-	b.purposes = append(b.purposes, purpose)
+func (b *recordingBackend) Decrypt(_ context.Context, fieldID cipher.FieldID, data []byte) ([]byte, error) {
+	b.fields = append(b.fields, fieldID)
 	return data, nil
 }
 
@@ -162,7 +162,7 @@ func TestKeyring_AuthenticateLocalHeaderAndField(t *testing.T) {
 
 	_, err = ring.Encrypt(ctx, "", []byte("secret"))
 	require.Error(t, err)
-	sealed, err := ring.Encrypt(ctx, "field", []byte("secret"))
+	sealed, err := ring.Encrypt(ctx, cipher.FieldSlackAccessToken, []byte("secret"))
 	require.NoError(t, err)
 
 	header := make([]byte, 78)
@@ -175,11 +175,16 @@ func TestKeyring_AuthenticateLocalHeaderAndField(t *testing.T) {
 	gcm, err := stdcipher.NewGCM(block)
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, len(body), gcm.NonceSize())
-	got, err := gcm.Open(nil, body[:gcm.NonceSize()], body[gcm.NonceSize():], append(header, "field"...))
+	got, err := gcm.Open(
+		nil,
+		body[:gcm.NonceSize()],
+		body[gcm.NonceSize():],
+		append(header, "slack.installation.access_token"...),
+	)
 	require.NoError(t, err)
 	assert.Equal(t, []byte("secret"), got)
 
-	_, err = ring.Decrypt(ctx, "other", sealed)
+	_, err = ring.Decrypt(ctx, cipher.FieldSlackRefreshToken, sealed)
 	require.Error(t, err)
 	_, err = cipher.Decrypt(body, local)
 	require.Error(t, err)
@@ -191,7 +196,7 @@ func TestKeyring_AuthenticateLocalHeaderAndField(t *testing.T) {
 		append(header, legacy...),
 		sealed[:len(sealed)-1],
 	} {
-		got, err := ring.Decrypt(ctx, "field", invalid)
+		got, err := ring.Decrypt(ctx, cipher.FieldSlackAccessToken, invalid)
 		require.Error(t, err)
 		assert.Nil(t, got)
 	}
@@ -226,12 +231,12 @@ func TestKeyring_RejectInvalidTagsWithoutFallback(t *testing.T) {
 		assert.Nil(t, got)
 	}
 
-	assert.Empty(t, backend.purposes)
+	assert.Empty(t, backend.fields)
 
 	got, err := ring.Decrypt(t.Context(), "field", valid)
 	require.NoError(t, err)
 	assert.Equal(t, []byte("payload"), got)
-	assert.Equal(t, []string{hex.EncodeToString(header) + ":field"}, backend.purposes)
+	assert.Equal(t, []cipher.FieldID{cipher.FieldID(hex.EncodeToString(header) + ":field")}, backend.fields)
 }
 
 func TestKeyring_UntaggedDataNeverUsesRemoteKey(t *testing.T) {
@@ -242,7 +247,7 @@ func TestKeyring_UntaggedDataNeverUsesRemoteKey(t *testing.T) {
 	require.NoError(t, err)
 	_, err = ring.Decrypt(t.Context(), "field", []byte("untagged"))
 	require.Error(t, err)
-	assert.Empty(t, remote.purposes)
+	assert.Empty(t, remote.fields)
 }
 
 func TestKeyring_LegacyLocalCompatibility(t *testing.T) {

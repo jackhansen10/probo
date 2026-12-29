@@ -58,10 +58,10 @@ func NewKMS(client *kms.Client, keyARN string) *KMS {
 
 // The authenticated header binds every chunk to its version, random message
 // ID and total plaintext length. The context is public in CloudTrail.
-func kmsContext(purpose string, header []byte, index int) map[string]string {
+func kmsContext(fieldID FieldID, header []byte, index int) map[string]string {
 	return map[string]string{
 		"purpose": "probod-data",
-		"field":   purpose,
+		"field":   string(fieldID),
 		"header":  hex.EncodeToString(header),
 		"chunk":   strconv.Itoa(index),
 	}
@@ -97,9 +97,9 @@ func runChunks(ctx context.Context, count int, fn func(context.Context, int) err
 	return ctx.Err()
 }
 
-func (k *KMS) Encrypt(ctx context.Context, purpose string, data []byte) ([]byte, error) {
-	if len(data) > kmsMaxValueSize || purpose == "" {
-		return nil, errors.New("invalid KMS plaintext length or purpose")
+func (k *KMS) Encrypt(ctx context.Context, fieldID FieldID, data []byte) ([]byte, error) {
+	if len(data) > kmsMaxValueSize || fieldID == "" {
+		return nil, errors.New("invalid KMS plaintext length or field ID")
 	}
 
 	header := make([]byte, kmsHeaderSize)
@@ -126,7 +126,7 @@ func (k *KMS) Encrypt(ctx context.Context, purpose string, data []byte) ([]byte,
 				&kms.EncryptInput{
 					KeyId:             &k.keyARN,
 					Plaintext:         data[start:min(start+kmsChunkSize, len(data))],
-					EncryptionContext: kmsContext(purpose, header, i),
+					EncryptionContext: kmsContext(fieldID, header, i),
 				},
 			)
 			if err != nil {
@@ -155,9 +155,9 @@ func (k *KMS) Encrypt(ctx context.Context, purpose string, data []byte) ([]byte,
 	return sealed, nil
 }
 
-func (k *KMS) Decrypt(ctx context.Context, purpose string, data []byte) ([]byte, error) {
-	if len(data) < kmsHeaderSize || !bytes.HasPrefix(data, []byte(kmsV1)) || purpose == "" {
-		return nil, errors.New("invalid KMS ciphertext header or purpose")
+func (k *KMS) Decrypt(ctx context.Context, fieldID FieldID, data []byte) ([]byte, error) {
+	if len(data) < kmsHeaderSize || !bytes.HasPrefix(data, []byte(kmsV1)) || fieldID == "" {
+		return nil, errors.New("invalid KMS ciphertext header or field ID")
 	}
 
 	header, remaining := data[:kmsHeaderSize], data[kmsHeaderSize:]
@@ -198,7 +198,7 @@ func (k *KMS) Decrypt(ctx context.Context, purpose string, data []byte) ([]byte,
 				&kms.DecryptInput{
 					KeyId:             &k.keyARN,
 					CiphertextBlob:    blobs[i],
-					EncryptionContext: kmsContext(purpose, header, i),
+					EncryptionContext: kmsContext(fieldID, header, i),
 				},
 			)
 			if err != nil {

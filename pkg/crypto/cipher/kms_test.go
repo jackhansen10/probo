@@ -250,7 +250,7 @@ func TestKeyring_KMSRotation(t *testing.T) {
 	require.NoError(t, err)
 
 	plain := bytes.Repeat([]byte("x"), 4097)
-	sealed, err := before.Encrypt(ctx, "field", plain)
+	sealed, err := before.Encrypt(ctx, FieldSlackAccessToken, plain)
 	require.NoError(t, err)
 
 	header := make([]byte, 78)
@@ -263,30 +263,34 @@ func TestKeyring_KMSRotation(t *testing.T) {
 	assert.Equal(t, uint16(8), binary.BigEndian.Uint16(body[29:31]))
 	assert.Equal(t, uint16(8), binary.BigEndian.Uint16(body[39:41]))
 	assert.False(t, after.IsCurrent(sealed))
-	got, err := after.Decrypt(ctx, "field", sealed)
+	got, err := after.Decrypt(ctx, FieldSlackAccessToken, sealed)
 	require.NoError(t, err)
 	assert.Equal(t, plain, got)
+
+	var chunks []string
 
 	stub.mu.Lock()
 	for _, req := range stub.records {
-		assert.Equal(t, hex.EncodeToString(header)+":field", req.EncryptionContext["field"])
+		assert.Equal(t, hex.EncodeToString(header)+":slack.installation.access_token", req.EncryptionContext["field"])
 		assert.Equal(t, hex.EncodeToString(body[:29]), req.EncryptionContext["header"])
+		chunks = append(chunks, req.EncryptionContext["chunk"])
 	}
 
 	stub.mu.Unlock()
+	assert.ElementsMatch(t, []string{"0", "1"}, chunks)
 
-	current, err := after.Encrypt(ctx, "field", got)
+	current, err := after.Encrypt(ctx, FieldSlackAccessToken, got)
 	require.NoError(t, err)
 	assert.True(t, after.IsCurrent(current))
-	got, err = before.Decrypt(ctx, "field", current)
+	got, err = before.Decrypt(ctx, FieldSlackAccessToken, current)
 	require.NoError(t, err)
 	assert.Equal(t, plain, got)
 
-	_, err = after.Decrypt(ctx, "other", sealed)
+	_, err = after.Decrypt(ctx, FieldSlackRefreshToken, sealed)
 	require.Error(t, err)
-	_, err = after.Decrypt(ctx, "field", bytes.Replace(sealed, []byte("one"), []byte("two"), 1))
+	_, err = after.Decrypt(ctx, FieldSlackAccessToken, bytes.Replace(sealed, []byte("one"), []byte("two"), 1))
 	require.Error(t, err)
 
-	_, err = after.Decrypt(ctx, "field", body)
+	_, err = after.Decrypt(ctx, FieldSlackAccessToken, body)
 	require.Error(t, err)
 }

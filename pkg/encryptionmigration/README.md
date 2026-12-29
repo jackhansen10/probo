@@ -77,6 +77,12 @@ The ID and field are authenticated with the value; never rename an ID or
 change its material in place. Unknown keys and authentication failures are
 errors, not a signal to try another key.
 
+The [field IDs](../crypto/cipher/field.go) identify logical uses, not SQL
+columns. Renaming a column must not change its field ID. Named values
+written by earlier, unreleased builds using column names as IDs cannot be
+read with the new IDs. The worker cannot repair them, even if their headers
+already match the writer. Released, untagged AES values are unaffected.
+
 For a **new, empty installation**, configure only the desired writer and leave
 `encryption_migration` empty. For a new local key use `openssl rand -base64 32`.
 For a KMS-only installation, omit `v1` and set `write-key: v2` from the
@@ -116,7 +122,10 @@ those resources. Allow HTTPS to the regional KMS endpoint and access to the
 workload's credential provider. Trust only administrator-controlled AWS
 endpoint overrides: the KMS endpoint receives plaintext. Do not enable SDK
 body logging. Encryption context is visible in CloudTrail; it contains
-format and field metadata, never the secret value.
+format and field metadata, never the secret value. The `purpose` condition
+above is common to all fields. If you also restrict `field`, allow the
+hex-encoded keyring header followed by `:` and the field ID for stored
+values, and `kms.startup_probe` alone for the startup check.
 
 Every configured KMS key, even a reader, must pass a startup `Encrypt`/`Decrypt`
 round trip. This checks access, not stored data. KMS failures never fall back

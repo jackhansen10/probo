@@ -58,7 +58,7 @@ func (w *WebhookSubscription) GenerateSigningSecret(ctx context.Context, encrypt
 
 	signingSecret := "whsec_" + hexSecret
 
-	encrypted, err := encryptionKey.Encrypt(ctx, "encrypted_signing_secret", []byte(signingSecret))
+	encrypted, err := encryptionKey.Encrypt(ctx, cipher.FieldWebhookSigningSecret, []byte(signingSecret))
 	if err != nil {
 		return "", fmt.Errorf("cannot encrypt signing secret: %w", err)
 	}
@@ -73,7 +73,7 @@ func (w *WebhookSubscription) DecryptSigningSecret(ctx context.Context, encrypti
 		return "", fmt.Errorf("no encrypted signing secret")
 	}
 
-	plaintext, err := encryptionKey.Decrypt(ctx, "encrypted_signing_secret", w.EncryptedSigningSecret)
+	plaintext, err := encryptionKey.Decrypt(ctx, cipher.FieldWebhookSigningSecret, w.EncryptedSigningSecret)
 	if err != nil {
 		return "", fmt.Errorf("cannot decrypt signing secret: %w", err)
 	}

@@ -30,6 +30,7 @@ import (
 	"go.gearno.de/kit/pg"
 	"go.probo.inc/probo/pkg/connectorprotocol"
 	"go.probo.inc/probo/pkg/coredata"
+	"go.probo.inc/probo/pkg/crypto/cipher"
 	"go.probo.inc/probo/pkg/gid"
 	"go.probo.inc/probo/pkg/page"
 	client "go.probo.inc/probo/pkg/task/sync/asana/client"
@@ -248,7 +249,7 @@ func (s *Service) openAsanaSecret(ctx context.Context, sealed string) (string, e
 		return "", fmt.Errorf("cannot decode Asana webhook secret: %w", err)
 	}
 
-	plain, err := s.encryptionKey.Decrypt(ctx, "secret_ciphertext", raw)
+	plain, err := s.encryptionKey.Decrypt(ctx, cipher.FieldAsanaWebhookSecret, raw)
 	if err != nil {
 		return "", fmt.Errorf("cannot decrypt Asana webhook secret: %w", err)
 	}
