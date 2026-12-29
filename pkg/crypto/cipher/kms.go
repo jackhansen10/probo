@@ -218,6 +218,7 @@ func (k *KMS) decrypt(ctx context.Context, tenantID gid.TenantID, data []byte) (
 	}
 
 	paddedSize := max(1, int(size))
+
 	blobs := make([][]byte, (paddedSize+kmsChunkSize-1)/kmsChunkSize)
 	for i := range blobs {
 		if len(remaining) < 2 {

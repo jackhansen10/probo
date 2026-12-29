@@ -341,6 +341,7 @@ func TestInteractiveCommandDispatchesApproveAllWithoutValue(t *testing.T) {
 		&coredata.SlackInteractivePayload{Payload: []byte(raw)},
 	)
 	require.NoError(t, err)
+
 	recorder := &recordingActionCapability{}
 	registry := probot.NewCapabilityRegistry()
 	require.NoError(t, registry.Register(recorder))
