@@ -214,9 +214,8 @@ Follow the [encryption migration guide](../../../../pkg/encryptionmigration/READ
 for IAM permissions and migration checks.
 
 1. Upgrade all replicas to an image supporting named keys with the
-   original `probo.encryptionKey`. Regenerate old signed calendar links
-   once all replicas are upgraded. New feed tokens migrate with other
-   encrypted values and do not depend on the cookie secret.
+   original `probo.encryptionKey`. Stored calendar feed tokens migrate
+   with other encrypted values without changing their URLs.
 2. Prepare all readers with both keys, `writeKey: v1` and an empty `encryption_migration` table.
    Keep the original local key under the name `v1`: upgraded replicas still
    using `probo.encryptionKey` can read labelled `v1` writes; older binaries
@@ -386,6 +385,12 @@ Use your PostgreSQL provider's backup solution (e.g., AWS RDS automated backups,
 ```bash
 helm upgrade probo . -f values-production.yaml
 ```
+
+**Audit program calendars:** The upgrade from signed URLs to stored feed
+tokens invalidates old subscriptions. Once all replicas are upgraded, users
+must use **Add to calendar** to replace those subscriptions. New tokens are
+encrypted with the application key. Keep the full URLs private and omit
+query strings from access logs.
 
 ## Uninstalling
 

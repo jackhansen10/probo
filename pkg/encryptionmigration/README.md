@@ -17,9 +17,11 @@ Back up PostgreSQL and retain all required keys and their IDs separately.
 Rehearse the rollout on an isolated restore. Check for a restored migration
 request **before starting any replicas**: a matching writer would resume it.
 
-`probod` applies the [schema migration](../coredata/migrations/20261229T103804Z.sql)
-at startup. It creates the migration request and calendar feed tables and
-deletes cached plaintext TLS keys, not encrypted certificates. The migration
+`probod` applies pending schema migrations at startup. After the
+[calendar feed table](../coredata/migrations/20261229T163646Z.sql), the
+[key migration schema](../coredata/migrations/20261229T164523Z.sql) creates
+the empty migration request table and deletes cached plaintext TLS keys,
+not encrypted certificates. The migration
 role must be able to create the tables and index and clear the cache. The
 application needs `INSERT` and `SELECT` on `audit_program_calendar_feeds`.
 The worker needs `SELECT` and `UPDATE`
@@ -28,9 +30,10 @@ on `encryption_migration` and the [encrypted sources](#worker-behavior), plus
 `INSERT (target)` and `DELETE` on `encryption_migration`. Collect worker logs
 from every replica sharing the database.
 
-**Calendar subscriptions:** This upgrade invalidates old feed URLs, even
-if you keep the original encryption key. After all replicas have upgraded,
-use **Add to calendar** to replace any existing subscriptions. Treat the full
+**Calendar subscriptions:** Stored tokens issued before named keys remain
+valid with the original local key as `v1`. Only installations upgrading from
+signed URLs need to replace those subscriptions with **Add to calendar**
+after all replicas have upgraded. Treat the full
 URL as a bearer credential: anyone with it can read that program's calendar.
 Keep query strings out of access logs.
 
@@ -45,8 +48,9 @@ and n8n calendar exports return both URLs, so each call issues a token.
 
 Migrating the encrypted tokens preserves their URLs. For KMS-backed feeds,
 each issuance calls `Encrypt` and each live refresh calls `Decrypt`. No KMS
-signing key or cookie-derived secret is used. An older binary cannot serve
-these URLs after rollback.
+signing key or cookie-derived secret is used. A binary that supports stored
+tokens but predates named keys can only read untagged local AES values.
+Reversing to a named `v1` does not restore that format.
 
 Keep the cookie secret private and identical across replicas and restarts.
 Mounted configurations that relied on the old built-in default must now

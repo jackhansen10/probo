@@ -18,24 +18,6 @@
 -- OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 -- SOFTWARE.
 
--- Only certificates.encrypted_ssl_private_key is authoritative. Keep the
--- cache table available to older replicas during the rolling upgrade.
-DELETE FROM cached_certificates;
-
--- An empty table disables backfill. Operators insert only the logical key
--- ID; one matching replica at a time leases the shared cursor.
-CREATE TABLE encryption_migration (
-    singleton BOOLEAN GENERATED ALWAYS AS (TRUE) STORED PRIMARY KEY,
-    target TEXT COLLATE "C" NOT NULL CHECK (target ~ '^[A-Za-z0-9_.-]{1,64}$'),
-    lease_id UUID,
-    source_index INTEGER,
-    last_id TEXT,
-    last_sub TEXT,
-    available_at TIMESTAMPTZ,
-    updated_at TIMESTAMPTZ,
-    last_pass_at TIMESTAMPTZ
-);
-
 -- The lookup digest is not a bearer credential. Only the encrypted value
 -- contains the random token issued to the subscriber.
 CREATE TABLE audit_program_calendar_feeds (

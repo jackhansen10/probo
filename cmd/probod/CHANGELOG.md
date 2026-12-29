@@ -4,6 +4,32 @@ All notable changes to `probod` (the server, including the bundled `@probo/conso
 
 ## Unreleased
 
+### Added
+
+- `DEVICE_MANAGER` membership role, with console shell access and the same
+  ITAM permissions as an admin, so owners can delegate device management
+  without granting the rest of the console
+
+## [0.383.0] - 2026-12-29
+
+### Added
+
+- Add Audits and Programs tabs with count badges
+
+### Changed
+
+- Enable SCIM avatar sync for all organizations
+- Redesign notification and transactional emails
+
+### Fixed
+
+- Preserve the console display mode across reloads and sync it across
+  open tabs
+- Fix the Google Calendar add link for calendar feeds
+- Align the icon and label in the audit program delete menu item
+- Paginate framework controls in the sidebar so all controls are
+  reachable, while showing the full control count
+
 ## [0.382.0] - 2026-12-28
 
 ### Added

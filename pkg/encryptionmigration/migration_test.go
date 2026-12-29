@@ -150,9 +150,12 @@ CREATE TEMP TABLE audit_programs (id text PRIMARY KEY);
 INSERT INTO audit_programs VALUES ('program');`,
 	)
 
-	schema, err := coredata.Migrations.ReadFile("migrations/20261229T103804Z.sql")
-	require.NoError(t, err)
-	exec(t, db, strings.ReplaceAll(string(schema), "CREATE TABLE", "CREATE TEMP TABLE"))
+	for _, path := range []string{"migrations/20261229T163646Z.sql", "migrations/20261229T164523Z.sql"} {
+		schema, err := coredata.Migrations.ReadFile(path)
+		require.NoError(t, err)
+		exec(t, db, strings.ReplaceAll(string(schema), "CREATE TABLE", "CREATE TEMP TABLE"))
+	}
+
 	check(t, db, `SELECT NOT EXISTS (SELECT FROM cached_certificates)`)
 
 	return db
@@ -425,9 +428,8 @@ func TestWorker_RotateAndRetireKeys(t *testing.T) {
 	tokenHash := fmt.Sprintf("%x", sha256.Sum256(token))
 	createdAt := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	expiresAt := createdAt.AddDate(1, 0, 0)
-	initial, err := cipher.NewKeyring(keys, "v1")
-	require.NoError(t, err)
-	encryptedToken, err := initial.Encrypt(ctx, cipher.FieldAuditProgramCalendarFeedToken, token)
+	// The standalone calendar implementation writes untagged local AES.
+	encryptedToken, err := cipher.Encrypt(token, old)
 	require.NoError(t, err)
 	exec(
 		t,
