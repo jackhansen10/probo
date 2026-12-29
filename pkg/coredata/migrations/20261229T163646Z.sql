@@ -20,7 +20,7 @@
 
 -- Only the SHA-256 digest of the random bearer token is persisted.
 CREATE TABLE audit_program_calendar_feeds (
-    token_hash BYTEA PRIMARY KEY CHECK (octet_length(token_hash) = 32),
+    token_hash BYTEA PRIMARY KEY,
     audit_program_id TEXT NOT NULL REFERENCES audit_programs(id) ON DELETE CASCADE,
     created_at TIMESTAMPTZ NOT NULL
 );

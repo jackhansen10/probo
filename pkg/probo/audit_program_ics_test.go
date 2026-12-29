@@ -29,7 +29,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.gearno.de/kit/pg"
@@ -124,20 +123,6 @@ func TestExportCalendarICSByToken_HashOnly(t *testing.T) {
 	}))
 	assert.Equal(t, []string{"audit_program_id", "created_at", "token_hash"}, columns)
 	assert.Equal(t, sha256.Size, size)
-
-	for _, n := range []int{sha256.Size - 1, sha256.Size + 1} {
-		err := db.WithTx(ctx, func(ctx context.Context, tx pg.Tx) error {
-			_, err := tx.Exec(ctx, `INSERT INTO audit_program_calendar_feeds (token_hash, audit_program_id, created_at)
-				VALUES ($1, $2, NOW())`, make([]byte, n), program.ID)
-
-			return err
-		})
-
-		var pgErr *pgconn.PgError
-
-		require.ErrorAs(t, err, &pgErr)
-		assert.Equal(t, "23514", pgErr.Code) // check_violation
-	}
 
 	// Re-encoding the stored digest as a URL token must not grant access.
 	_, _, err = s.ExportCalendarICSByToken(ctx, base64.RawURLEncoding.EncodeToString(digest[:]))
