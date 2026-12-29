@@ -23,7 +23,6 @@ package encryptionmigration
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -145,16 +144,12 @@ CREATE TEMP TABLE webhook_subscriptions (id text PRIMARY KEY, encrypted_signing_
 CREATE TEMP TABLE slackbot_installations (id text PRIMARY KEY, encrypted_access_token bytea NOT NULL, encrypted_refresh_token bytea);
 CREATE TEMP TABLE slackbot_bind_callbacks (team_id text, user_id text, encrypted_response_url bytea NOT NULL, PRIMARY KEY (team_id, user_id));
 CREATE TEMP TABLE slackbot_interactive_commands (id text PRIMARY KEY, encrypted_payload bytea NOT NULL);
-CREATE TEMP TABLE asana_webhook_handshakes (nonce text PRIMARY KEY, secret_ciphertext bytea NOT NULL);
-CREATE TEMP TABLE audit_programs (id text PRIMARY KEY);
-INSERT INTO audit_programs VALUES ('program');`,
+CREATE TEMP TABLE asana_webhook_handshakes (nonce text PRIMARY KEY, secret_ciphertext bytea NOT NULL);`,
 	)
 
-	for _, path := range []string{"migrations/20261229T163646Z.sql", "migrations/20261229T164523Z.sql"} {
-		schema, err := coredata.Migrations.ReadFile(path)
-		require.NoError(t, err)
-		exec(t, db, strings.ReplaceAll(string(schema), "CREATE TABLE", "CREATE TEMP TABLE"))
-	}
+	schema, err := coredata.Migrations.ReadFile("migrations/20261229T164523Z.sql")
+	require.NoError(t, err)
+	exec(t, db, strings.ReplaceAll(string(schema), "CREATE TABLE", "CREATE TEMP TABLE"))
 
 	check(t, db, `SELECT NOT EXISTS (SELECT FROM cached_certificates)`)
 
@@ -424,24 +419,6 @@ func TestWorker_RotateAndRetireKeys(t *testing.T) {
 	require.NoError(t, err)
 	exec(t, db, `INSERT INTO slackbot_interactive_commands VALUES ('payload', $1)`, legacy)
 
-	token := []byte("calendar-feed-token")
-	tokenHash := fmt.Sprintf("%x", sha256.Sum256(token))
-	createdAt := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
-	expiresAt := createdAt.AddDate(1, 0, 0)
-	// The standalone calendar implementation writes untagged local AES.
-	encryptedToken, err := cipher.Encrypt(token, old)
-	require.NoError(t, err)
-	exec(
-		t,
-		db,
-		`INSERT INTO audit_program_calendar_feeds (token_hash, audit_program_id, encrypted_token, expires_at, created_at)
-VALUES ($1, 'program', $2, $3, $4)`,
-		tokenHash,
-		encryptedToken,
-		expiresAt,
-		createdAt,
-	)
-
 	// Both remote and local keys can rotate independently. Only the current
 	// key must be necessary after each successful pass, including reversal.
 	for _, writer := range []string{"v2", "v3", "v4", "v1"} {
@@ -451,7 +428,7 @@ VALUES ($1, 'program', $2, $3, $4)`,
 		stats, err := runPass(t, db, ring)
 		require.NoError(t, err)
 		exec(t, db, `DELETE FROM encryption_migration WHERE target = $1`, writer)
-		assert.Equal(t, Stats{Scanned: 2, Migrated: 2}, stats)
+		assert.Equal(t, Stats{Scanned: 1, Migrated: 1}, stats)
 
 		only, err := cipher.NewKeyring(map[string]cipher.Backend{writer: keys[writer]}, writer)
 		require.NoError(t, err)
@@ -465,25 +442,6 @@ VALUES ($1, 'program', $2, $3, $4)`,
 		got, err := only.Decrypt(ctx, cipher.FieldSlackInteractivePayload, sealed)
 		require.NoError(t, err)
 		assert.Equal(t, plain, got)
-
-		err = db.WithConn(
-			ctx,
-			func(ctx context.Context, conn pg.Querier) error {
-				return conn.QueryRow(
-					ctx,
-					`SELECT encrypted_token FROM audit_program_calendar_feeds
-WHERE token_hash = $1 AND audit_program_id = 'program' AND expires_at = $2 AND created_at = $3`,
-					tokenHash,
-					expiresAt,
-					createdAt,
-				).Scan(&encryptedToken)
-			},
-		)
-		require.NoError(t, err)
-		assert.True(t, only.IsCurrent(encryptedToken))
-		got, err = only.Decrypt(ctx, cipher.FieldAuditProgramCalendarFeedToken, encryptedToken)
-		require.NoError(t, err)
-		assert.Equal(t, token, got)
 	}
 }
 
@@ -524,7 +482,6 @@ func TestSources_FieldIDs(t *testing.T) {
 		{"slackbot_interactive_commands.encrypted_payload", "slack.interactive_command.payload"},
 		{"asana_webhook_handshakes.secret_ciphertext", "asana.webhook.secret"},
 		{"connectors.settings.webhooks.secret", "asana.webhook.secret"},
-		{"audit_program_calendar_feeds.encrypted_token", "audit_program.calendar_feed.token"},
 	}
 	require.Len(t, sources, len(want))
 

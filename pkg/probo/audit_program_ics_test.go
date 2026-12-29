@@ -21,35 +21,30 @@
 package probo
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.gearno.de/kit/pg"
 	"go.probo.inc/probo/internal/test"
 	"go.probo.inc/probo/pkg/baseurl"
 	"go.probo.inc/probo/pkg/coredata"
-	"go.probo.inc/probo/pkg/crypto/cipher"
 	"go.probo.inc/probo/pkg/gid"
 )
 
-func TestExportCalendarICSByToken_EncryptedCredential(t *testing.T) {
+func TestExportCalendarICSByToken_HashOnly(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
 	db := test.PGClient(t)
-	ring, err := cipher.NewKeyring(map[string]cipher.Backend{"local": cipher.EncryptionKey{1}}, "local")
-	require.NoError(t, err)
-
-	s := AuditProgramService{svc: &Service{pg: db, encryptionKey: ring, baseURL: "https://console.example.com"}}
+	s := AuditProgramService{svc: &Service{pg: db, baseURL: "https://console.example.com"}}
 	tenant := gid.NewTenantID()
 	scope := coredata.NewScope(tenant, gid.Nil)
 	now := time.Now()
@@ -101,57 +96,73 @@ func TestExportCalendarICSByToken_EncryptedCredential(t *testing.T) {
 		}))
 	})
 
+	_, err := s.ExportCalendar(ctx, coredata.NewScope(gid.NewTenantID(), gid.Nil), program.ID)
+	require.Error(t, err)
+
 	export, err := s.ExportCalendar(ctx, scope, program.ID)
 	require.NoError(t, err)
 	feed, err := url.Parse(export.FeedURL)
-	require.NoError(t, err)
+	require.True(t, err == nil, "invalid calendar URL")
 
 	token := feed.Query().Get("token")
 	raw, err := base64.RawURLEncoding.Strict().DecodeString(token)
 	require.NoError(t, err)
-	require.Len(t, raw, 32)
+	require.True(t, len(raw) == 32)
 
 	digest := sha256.Sum256(raw)
 
 	var (
-		sealed           []byte
-		created, expires time.Time
+		columns []string
+		size    int
 	)
 
 	require.NoError(t, db.WithConn(ctx, func(ctx context.Context, conn pg.Querier) error {
-		return conn.QueryRow(ctx, `SELECT encrypted_token, created_at, expires_at FROM audit_program_calendar_feeds
-			WHERE token_hash = $1 AND audit_program_id = $2`, hex.EncodeToString(digest[:]), program.ID).
-			Scan(&sealed, &created, &expires)
+		return conn.QueryRow(ctx, `SELECT ARRAY(SELECT jsonb_object_keys(to_jsonb(f)) ORDER BY 1), octet_length(token_hash)
+			FROM audit_program_calendar_feeds f
+			WHERE token_hash = $1::bytea AND audit_program_id = $2 AND created_at IS NOT NULL`, digest[:], program.ID).
+			Scan(&columns, &size)
 	}))
-	assert.Equal(t, 5*365*24*time.Hour, expires.Sub(created))
-	require.True(t, ring.IsCurrent(sealed))
-	plain, err := ring.Decrypt(ctx, "audit_program.calendar_feed.token", sealed)
+	assert.Equal(t, []string{"audit_program_id", "created_at", "token_hash"}, columns)
+	assert.Equal(t, sha256.Size, size)
+
+	for _, n := range []int{sha256.Size - 1, sha256.Size + 1} {
+		err := db.WithTx(ctx, func(ctx context.Context, tx pg.Tx) error {
+			_, err := tx.Exec(ctx, `INSERT INTO audit_program_calendar_feeds (token_hash, audit_program_id, created_at)
+				VALUES ($1, $2, NOW())`, make([]byte, n), program.ID)
+
+			return err
+		})
+
+		var pgErr *pgconn.PgError
+
+		require.ErrorAs(t, err, &pgErr)
+		assert.Equal(t, "23514", pgErr.Code) // check_violation
+	}
+
+	// Re-encoding the stored digest as a URL token must not grant access.
+	_, _, err = s.ExportCalendarICSByToken(ctx, base64.RawURLEncoding.EncodeToString(digest[:]))
+	require.ErrorIs(t, err, ErrInvalidCalendarFeedToken)
+
+	second, err := s.ExportCalendar(ctx, scope, other.ID)
 	require.NoError(t, err)
-	assert.True(t, bytes.HasPrefix(plain, raw))
+	secondFeed, err := url.Parse(second.FeedURL)
+	require.True(t, err == nil, "invalid calendar URL")
 
 	_, filename, err := s.ExportCalendarICSByToken(ctx, token)
 	require.NoError(t, err)
-	assert.Equal(t, export.Filename, filename)
+	assert.Equal(t, "first.ics", filename)
 
-	// Changing only the lookup row cannot extend access or switch programs.
-	for _, change := range []struct {
-		programID gid.GID
-		expiresAt time.Time
-	}{
-		{program.ID, expires.Add(time.Hour)},
-		{other.ID, expires},
-	} {
-		require.NoError(t, db.WithTx(ctx, func(ctx context.Context, tx pg.Tx) error {
-			_, err := tx.Exec(ctx, `UPDATE audit_program_calendar_feeds
-				SET audit_program_id = $1, expires_at = $2 WHERE token_hash = $3`,
-				change.programID, change.expiresAt, hex.EncodeToString(digest[:]))
+	require.NoError(t, db.WithTx(ctx, func(ctx context.Context, tx pg.Tx) error {
+		_, err := tx.Exec(ctx, `DELETE FROM audit_program_calendar_feeds WHERE token_hash = $1`, digest[:])
+		return err
+	}))
 
-			return err
-		}))
+	_, _, err = s.ExportCalendarICSByToken(ctx, token)
+	require.ErrorIs(t, err, ErrInvalidCalendarFeedToken)
 
-		_, _, err = s.ExportCalendarICSByToken(ctx, token)
-		require.ErrorIs(t, err, ErrInvalidCalendarFeedToken)
-	}
+	_, filename, err = s.ExportCalendarICSByToken(ctx, secondFeed.Query().Get("token"))
+	require.NoError(t, err)
+	assert.Equal(t, "second.ics", filename)
 }
 
 func TestBuildAuditProgramICS(t *testing.T) {

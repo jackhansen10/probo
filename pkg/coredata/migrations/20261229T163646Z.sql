@@ -18,13 +18,10 @@
 -- OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 -- SOFTWARE.
 
--- The lookup digest is not a bearer credential. Only the encrypted value
--- contains the random token issued to the subscriber.
+-- Only the SHA-256 digest of the random bearer token is persisted.
 CREATE TABLE audit_program_calendar_feeds (
-    token_hash TEXT COLLATE "C" PRIMARY KEY,
+    token_hash BYTEA PRIMARY KEY CHECK (octet_length(token_hash) = 32),
     audit_program_id TEXT NOT NULL REFERENCES audit_programs(id) ON DELETE CASCADE,
-    encrypted_token BYTEA NOT NULL,
-    expires_at TIMESTAMPTZ NOT NULL,
     created_at TIMESTAMPTZ NOT NULL
 );
 

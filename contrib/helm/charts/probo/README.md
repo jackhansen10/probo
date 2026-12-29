@@ -214,8 +214,7 @@ Follow the [encryption migration guide](../../../../pkg/encryptionmigration/READ
 for IAM permissions and migration checks.
 
 1. Upgrade all replicas to an image supporting named keys with the
-   original `probo.encryptionKey`. Stored calendar feed tokens migrate
-   with other encrypted values without changing their URLs.
+   original `probo.encryptionKey`.
 2. Prepare all readers with both keys, `writeKey: v1` and an empty `encryption_migration` table.
    Keep the original local key under the name `v1`: upgraded replicas still
    using `probo.encryptionKey` can read labelled `v1` writes; older binaries
@@ -386,11 +385,16 @@ Use your PostgreSQL provider's backup solution (e.g., AWS RDS automated backups,
 helm upgrade probo . -f values-production.yaml
 ```
 
-**Audit program calendars:** The upgrade from signed URLs to stored feed
-tokens invalidates old subscriptions. Once all replicas are upgraded, users
-must use **Add to calendar** to replace those subscriptions. New tokens are
-encrypted with the application key. Keep the full URLs private and omit
-query strings from access logs.
+**Audit program calendars:** After upgrading all replicas, replace old
+signed subscriptions using **Add to calendar**. Each URL export issues a
+new random bearer token shared by the HTTPS and `webcal` links. Only its
+SHA-256 digest, the program ID and creation time are stored. No key is
+needed to refresh a feed. File-only downloads do not issue tokens.
+
+Links do not expire, and re-exporting does not revoke earlier links. Keep
+the full URLs private and omit query strings from access logs. To revoke
+one link, delete its row from `audit_program_calendar_feeds` by `token_hash`.
+Deleting a program revokes all of its links.
 
 ## Uninstalling
 
