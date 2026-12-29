@@ -22,6 +22,7 @@ package coredata
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
@@ -33,25 +34,21 @@ import (
 )
 
 type AuditProgramCalendarFeed struct {
-	TokenHash      string
+	TokenHash      [sha256.Size]byte
 	AuditProgramID gid.GID
-	EncryptedToken []byte
-	ExpiresAt      time.Time
 	CreatedAt      time.Time
 }
 
 func (f *AuditProgramCalendarFeed) Insert(ctx context.Context, tx pg.Tx, scope Scoper) error {
 	q := fmt.Sprintf(`
-INSERT INTO audit_program_calendar_feeds (token_hash, audit_program_id, encrypted_token, expires_at, created_at)
-SELECT @token_hash, id, @encrypted_token, @expires_at, @created_at
+INSERT INTO audit_program_calendar_feeds (token_hash, audit_program_id, created_at)
+SELECT @token_hash, id, @created_at
 FROM audit_programs
 WHERE %s AND id = @audit_program_id`, scope.SQLFragment())
 
 	args := pgx.StrictNamedArgs{
-		"token_hash":       f.TokenHash,
+		"token_hash":       f.TokenHash[:],
 		"audit_program_id": f.AuditProgramID,
-		"encrypted_token":  f.EncryptedToken,
-		"expires_at":       f.ExpiresAt,
 		"created_at":       f.CreatedAt,
 	}
 	maps.Copy(args, scope.SQLArguments())
@@ -68,16 +65,16 @@ WHERE %s AND id = @audit_program_id`, scope.SQLFragment())
 	return nil
 }
 
-// LoadByTokenHash looks up a candidate before the subscriber's tenant is
-// known. The caller must verify the encrypted credential before using its scope.
-func (f *AuditProgramCalendarFeed) LoadByTokenHash(ctx context.Context, conn pg.Querier, hash string) error {
+// LoadByTokenHash resolves a subscription before the tenant is known.
+// The program comes only from the stored row, never from the subscriber.
+func (f *AuditProgramCalendarFeed) LoadByTokenHash(ctx context.Context, conn pg.Querier, hash [sha256.Size]byte) error {
 	const q = `
-SELECT audit_program_id, encrypted_token, expires_at, created_at
+SELECT audit_program_id, created_at
 FROM audit_program_calendar_feeds
 WHERE token_hash = @token_hash`
 
-	err := conn.QueryRow(ctx, q, pgx.StrictNamedArgs{"token_hash": hash}).
-		Scan(&f.AuditProgramID, &f.EncryptedToken, &f.ExpiresAt, &f.CreatedAt)
+	err := conn.QueryRow(ctx, q, pgx.StrictNamedArgs{"token_hash": hash[:]}).
+		Scan(&f.AuditProgramID, &f.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrResourceNotFound
 	}

@@ -50,11 +50,6 @@ func handleAuditProgramCalendarFeed(
 				return
 			}
 
-			if errors.Is(err, probo.ErrExpiredCalendarFeedToken) {
-				http.Error(w, "expired token", http.StatusUnauthorized)
-				return
-			}
-
 			if errors.Is(err, coredata.ErrResourceNotFound) {
 				http.Error(w, "audit program not found", http.StatusNotFound)
 				return

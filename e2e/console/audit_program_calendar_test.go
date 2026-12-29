@@ -219,7 +219,7 @@ func TestAuditProgramCalendar_Authorization(t *testing.T) {
 	}
 }
 
-func TestAuditProgramCalendar_InvalidAndExpiredTokens(t *testing.T) {
+func TestAuditProgramCalendar_InvalidAndRevokedTokens(t *testing.T) {
 	t.Parallel()
 
 	owner := testutil.NewClient(t, testutil.RoleOwner)
@@ -233,23 +233,12 @@ func TestAuditProgramCalendar_InvalidAndExpiredTokens(t *testing.T) {
 	checkPublicCalendar(t, endpoint+"?token=invalid!", http.StatusUnauthorized)
 	checkPublicCalendar(t, endpoint+"?token="+base64.RawURLEncoding.EncodeToString(make([]byte, 32)), http.StatusUnauthorized)
 
-	var created, expires time.Time
-
 	err := test.PGClient(t).WithTx(
 		t.Context(),
 		func(ctx context.Context, tx pg.Tx) error {
-			err := tx.QueryRow(
+			_, err := tx.Exec(
 				ctx,
-				`SELECT created_at, expires_at FROM audit_program_calendar_feeds WHERE audit_program_id = $1`,
-				id,
-			).Scan(&created, &expires)
-			if err != nil {
-				return err
-			}
-
-			_, err = tx.Exec(
-				ctx,
-				`UPDATE audit_program_calendar_feeds SET expires_at = NOW() - INTERVAL '1 second' WHERE audit_program_id = $1`,
+				`UPDATE audit_program_calendar_feeds SET created_at = NOW() - INTERVAL '10 years' WHERE audit_program_id = $1`,
 				id,
 			)
 
@@ -257,6 +246,15 @@ func TestAuditProgramCalendar_InvalidAndExpiredTokens(t *testing.T) {
 		},
 	)
 	require.NoError(t, err)
-	assert.Equal(t, 5*365*24*time.Hour, expires.Sub(created))
+	checkPublicCalendar(t, feed["feedUrl"], http.StatusOK)
+
+	err = test.PGClient(t).WithTx(
+		t.Context(),
+		func(ctx context.Context, tx pg.Tx) error {
+			_, err := tx.Exec(ctx, `DELETE FROM audit_program_calendar_feeds WHERE audit_program_id = $1`, id)
+			return err
+		},
+	)
+	require.NoError(t, err)
 	checkPublicCalendar(t, feed["feedUrl"], http.StatusUnauthorized)
 }
