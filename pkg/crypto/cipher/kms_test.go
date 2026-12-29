@@ -131,7 +131,7 @@ func TestKMS_DirectEncryption(t *testing.T) {
 				data := bytes.Repeat([]byte("0123456789"), size/10+1)[:size]
 				sealed, err := backend.Encrypt(t.Context(), "test", data)
 				require.NoError(t, err)
-				assert.True(t, IsKMS(sealed))
+				assert.True(t, bytes.HasPrefix(sealed, []byte(kmsV1)))
 				plain, err := backend.Decrypt(t.Context(), "test", sealed)
 				require.NoError(t, err)
 				assert.Equal(t, data, plain)
@@ -177,40 +177,33 @@ func TestKeyring_MigrateAndRollBack(t *testing.T) {
 	ctx := t.Context()
 	local := EncryptionKey{1, 2, 3}
 	remote, stub := newTestKMS(t)
-	keys := map[string]Backend{"local": local, "remote": remote}
-	stage, err := NewKeyring(keys, "local", "local", "remote")
+	keys := map[string]Backend{"v1": local, "remote": remote}
+	stage, err := NewKeyring(keys, "v1")
 	require.NoError(t, err)
-	cutover, err := NewKeyring(keys, "remote", "local", "remote")
+	cutover, err := NewKeyring(keys, "remote")
 	require.NoError(t, err)
-	taggedOnly, err := NewKeyring(keys, "remote", "", "")
+	kmsOnly, err := NewKeyring(map[string]Backend{"remote": remote}, "remote")
 	require.NoError(t, err)
 
 	plain := []byte("persisted secret")
 	old, err := Encrypt(plain, local)
 	require.NoError(t, err)
-	oldKMS, err := remote.Encrypt(ctx, "test", plain)
-	require.NoError(t, err)
 
-	for _, legacy := range [][]byte{old, oldKMS} {
-		for _, ring := range []*Keyring{stage, cutover} {
-			assert.False(t, ring.IsCurrent(legacy))
-			got, err := ring.Decrypt(ctx, "test", legacy)
-			require.NoError(t, err)
-			assert.Equal(t, plain, got)
-		}
-
-		_, err = taggedOnly.Decrypt(ctx, "test", legacy)
-		require.Error(t, err)
+	for _, ring := range []*Keyring{stage, cutover} {
+		assert.False(t, ring.IsCurrent(old))
+		got, err := ring.Decrypt(ctx, "test", old)
+		require.NoError(t, err)
+		assert.Equal(t, plain, got)
 	}
 
-	_, err = remote.Decrypt(ctx, "test", old)
+	_, err = kmsOnly.Decrypt(ctx, "test", old)
 	require.Error(t, err)
 	current, err := cutover.Encrypt(ctx, "test", plain)
 	require.NoError(t, err)
 	assert.True(t, cutover.IsCurrent(current))
 	assert.False(t, stage.IsCurrent(current))
 
-	for _, backend := range []Backend{stage, cutover, taggedOnly} {
+	for _, backend := range []Backend{stage, cutover, kmsOnly} {
 		got, err := backend.Decrypt(ctx, "test", current)
 		require.NoError(t, err)
 		assert.Equal(t, plain, got)
@@ -251,9 +244,9 @@ func TestKeyring_KMSRotation(t *testing.T) {
 	ctx := t.Context()
 	remote, stub := newTestKMS(t)
 	keys := map[string]Backend{"one": remote, "two": remote}
-	before, err := NewKeyring(keys, "one", "", "one")
+	before, err := NewKeyring(keys, "one")
 	require.NoError(t, err)
-	after, err := NewKeyring(keys, "two", "", "one")
+	after, err := NewKeyring(keys, "two")
 	require.NoError(t, err)
 
 	plain := bytes.Repeat([]byte("x"), 4097)
@@ -294,7 +287,6 @@ func TestKeyring_KMSRotation(t *testing.T) {
 	_, err = after.Decrypt(ctx, "field", bytes.Replace(sealed, []byte("one"), []byte("two"), 1))
 	require.Error(t, err)
 
-	require.True(t, IsKMS(body))
 	_, err = after.Decrypt(ctx, "field", body)
 	require.Error(t, err)
 }

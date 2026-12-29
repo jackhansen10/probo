@@ -199,27 +199,19 @@ probo:
 ```
 
 Each name identifies one key permanently. Use a full KMS key ARN, not an
-alias. For unlabelled local data, `legacyKey` defaults to `v1` when `v1` is
-local. Leave `legacyKmsKey` unset when migrating from local AES.
+alias. Only the local key named `v1` can read original untagged AES data.
 For a new KMS-only database, omit `v1` and set `writeKey: v2`.
 
-The chart stores `keys` as a JSON object in the application Secret. To keep
-key material out of Helm values and release history, omit `keys` and set
-`probo.encryption.existingSecret` to a separate Secret in the same namespace.
-It must contain `encryption-keys` (the JSON object). When switching from
-inline keys, supply the complete desired values without `--reuse-values`;
-otherwise Helm can retain the old key map. Previous releases still contain
-any keys already supplied inline. Use a new Secret name or restart pods
-after changes: the chart checksum only tracks chart-managed secrets.
+The chart stores `keys` as a JSON object in the application Secret.
+Protect Helm values and release history: both contain any local AES keys.
+When retiring a reader, supply the complete desired values without
+`--reuse-values` so Helm does not retain the old key. Previous revisions
+still contain the keys supplied to them.
 
 #### Upgrading and rolling back
 
 Follow the [encryption migration guide](../../../../pkg/encryptionmigration/README.md)
-for IAM permissions and migration checks. Each replica
-renders its own config in memory at `/run/probod/config.yml`, even when
-`/data` is a shared persistent volume.
-After the previous pods have drained, securely remove any obsolete
-`/data/probod/config.yml` from that volume; it may contain the old key.
+for IAM permissions and migration checks.
 
 1. Upgrade all replicas to an image supporting named keys with the
    original `probo.encryptionKey`. Existing calendar links must be
@@ -235,7 +227,7 @@ After the previous pods have drained, securely remove any obsolete
    [SQL controls](../../../../pkg/encryptionmigration/README.md#control-backfill-in-postgresql)
    to inspect progress and stop backfill without restarting pods. Follow the
    [retirement checks](../../../../pkg/encryptionmigration/README.md#before-retiring-a-reader)
-   before removing `v1` and its legacy reference. A completed pass alone
+   before removing `v1`. A completed pass alone
    does not prove readability. Retain keys needed to restore backups.
 5. To roll back, delete the request, ensure both keys are available everywhere,
    switch writers to `v1`, drain `v2` writers, then run

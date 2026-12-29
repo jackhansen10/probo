@@ -40,7 +40,11 @@ const (
 	keyringIDSize   = 64
 )
 
-var keyIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+var (
+	keyIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+	// Only the local v1 entry corresponds to the original single-key format.
+	originalLocalHeader = newKeyringHeader("v1", EncryptionKey{})
+)
 
 // ValidKeyID reports whether id can appear in a keyring ciphertext header.
 func ValidKeyID(id string) bool {
@@ -55,10 +59,8 @@ type (
 	// Keyring indexes readers by the entire canonical header. Unknown versions,
 	// mismatched algorithms and nonzero padding cannot match a configured key.
 	Keyring struct {
-		keys      map[keyringHeader]Backend
-		writer    keyringHeader
-		legacy    Backend
-		legacyKMS Backend
+		keys   map[keyringHeader]Backend
+		writer keyringHeader
 	}
 )
 
@@ -83,9 +85,8 @@ func (h keyringHeader) kmsPurpose(purpose string) string {
 	return hex.EncodeToString(h[:]) + ":" + purpose
 }
 
-// NewKeyring snapshots keys. Empty legacy IDs disable reads of the corresponding
-// untagged format. Backends other than EncryptionKey must authenticate purpose.
-func NewKeyring(keys map[string]Backend, writeKey, legacyKey, legacyKMSKey string) (*Keyring, error) {
+// NewKeyring snapshots keys. Backends other than EncryptionKey must authenticate purpose.
+func NewKeyring(keys map[string]Backend, writeKey string) (*Keyring, error) {
 	k := &Keyring{keys: make(map[keyringHeader]Backend, len(keys))}
 	for id, backend := range keys {
 		if !ValidKeyID(id) {
@@ -107,30 +108,10 @@ func NewKeyring(keys map[string]Backend, writeKey, legacyKey, legacyKMSKey strin
 		if id == writeKey {
 			k.writer = header
 		}
-
-		if id == legacyKey {
-			k.legacy = backend
-		}
-
-		if id == legacyKMSKey {
-			k.legacyKMS = backend
-		}
 	}
 
 	if k.keys[k.writer] == nil {
 		return nil, errors.New("unknown write key")
-	}
-
-	if legacyKey != "" {
-		if _, remote := k.legacy.(*KMS); k.legacy == nil || remote {
-			return nil, errors.New("invalid legacy local key")
-		}
-	}
-
-	if legacyKMSKey != "" {
-		if _, local := k.legacyKMS.(EncryptionKey); k.legacyKMS == nil || local {
-			return nil, errors.New("invalid legacy KMS key")
-		}
 	}
 
 	return k, nil
@@ -172,16 +153,12 @@ func (k *Keyring) Encrypt(ctx context.Context, purpose string, data []byte) ([]b
 
 func (k *Keyring) Decrypt(ctx context.Context, purpose string, data []byte) ([]byte, error) {
 	if !bytes.HasPrefix(data, []byte(keyringMagic)) {
-		backend := k.legacy
-		if IsKMS(data) {
-			backend = k.legacyKMS
+		local, ok := k.keys[originalLocalHeader].(EncryptionKey)
+		if !ok {
+			return nil, errors.New("untagged ciphertext requires a local v1 key")
 		}
 
-		if backend == nil {
-			return nil, errors.New("no key configured for legacy ciphertext")
-		}
-
-		return backend.Decrypt(ctx, purpose, data)
+		return Decrypt(data, local)
 	}
 
 	if len(data) <= len(k.writer) || purpose == "" || !utf8.ValidString(purpose) {

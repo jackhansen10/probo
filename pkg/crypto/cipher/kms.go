@@ -37,8 +37,7 @@ import (
 )
 
 const (
-	kmsMagic        = "ProboKMS"
-	kmsV1           = kmsMagic + "\x01"
+	kmsV1           = "ProboKMS\x01"
 	kmsHeaderSize   = len(kmsV1) + 16 + 4
 	kmsChunkSize    = 4096
 	kmsMaxBlobSize  = 6144
@@ -55,12 +54,6 @@ type KMS struct {
 
 func NewKMS(client *kms.Client, keyARN string) *KMS {
 	return &KMS{client: client, keyARN: keyARN}
-}
-
-// IsKMS also recognizes unknown versions so a malformed or newer KMS value
-// can never trigger a retry with the local key.
-func IsKMS(data []byte) bool {
-	return bytes.HasPrefix(data, []byte(kmsMagic))
 }
 
 // The authenticated header binds every chunk to its version, random message

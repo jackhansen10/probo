@@ -761,24 +761,21 @@ func (b *Builder) Build() (*probodconfig.FullConfig, error) {
 
 func (b *Builder) buildEncryption() (*probodconfig.EncryptionConfig, error) {
 	raw := b.resolver.getEnv("PROBOD_ENCRYPTION_KEYS")
+	writer := b.resolver.getEnv("PROBOD_ENCRYPTION_WRITE_KEY")
 
-	cfg := &probodconfig.EncryptionConfig{
-		WriteKey:     b.resolver.getEnv("PROBOD_ENCRYPTION_WRITE_KEY"),
-		LegacyKey:    b.resolver.getEnv("PROBOD_ENCRYPTION_LEGACY_KEY"),
-		LegacyKMSKey: b.resolver.getEnv("PROBOD_ENCRYPTION_LEGACY_KMS_KEY"),
-	}
 	if err := b.resolver.Err(); err != nil {
 		return nil, fmt.Errorf("cannot resolve encryption settings: %w", err)
 	}
 
 	if raw == "" {
-		if cfg.WriteKey != "" || cfg.LegacyKey != "" || cfg.LegacyKMSKey != "" {
+		if writer != "" {
 			return nil, errors.New("PROBOD_ENCRYPTION_KEYS is required for named encryption settings")
 		}
 
 		return nil, nil
 	}
 
+	cfg := &probodconfig.EncryptionConfig{WriteKey: writer}
 	if err := jsonv2.Unmarshal([]byte(raw), &cfg.Keys, jsonv2.RejectUnknownMembers(true)); err != nil {
 		return nil, errors.New("cannot parse PROBOD_ENCRYPTION_KEYS: expected a JSON map of backend and key descriptors")
 	}

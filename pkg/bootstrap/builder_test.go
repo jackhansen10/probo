@@ -153,20 +153,16 @@ func TestBuilder_Build_EncryptionRoundTrip(t *testing.T) {
 				if named {
 					delete(env, "PROBOD_ENCRYPTION_KEY")
 					env["PROBOD_ENCRYPTION_KEYS"] = `{
-						"original": {"backend":"local","key":"` + key + `"},
+						"v1": {"backend":"local","key":"` + key + `"},
 						"remote": {"backend":"aws-kms","key":"` + arn + `"}
 					}`
 					env["PROBOD_ENCRYPTION_WRITE_KEY"] = "remote"
-					env["PROBOD_ENCRYPTION_LEGACY_KEY"] = "original"
-					env["PROBOD_ENCRYPTION_LEGACY_KMS_KEY"] = "remote"
 					want = &probodconfig.EncryptionConfig{
 						Keys: map[string]probodconfig.KeyConfig{
-							"original": {Backend: "local", Key: key},
-							"remote":   {Backend: "aws-kms", Key: arn},
+							"v1":     {Backend: "local", Key: key},
+							"remote": {Backend: "aws-kms", Key: arn},
 						},
-						WriteKey:     "remote",
-						LegacyKey:    "original",
-						LegacyKMSKey: "remote",
+						WriteKey: "remote",
 					}
 				}
 
@@ -244,8 +240,6 @@ func TestBuilder_Build_StrayEncryptionSettings(t *testing.T) {
 	for _, field := range []string{
 		"PROBOD_ENCRYPTION_BACKEND",
 		"PROBOD_KMS_KEY_ARN",
-		"PROBOD_ENCRYPTION_LEGACY_KEY",
-		"PROBOD_ENCRYPTION_LEGACY_KMS_KEY",
 	} {
 		t.Run(
 			field,

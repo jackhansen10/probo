@@ -42,7 +42,7 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           env:
             - name: CONFIG_FILE
-              value: "/run/probod/config.yml"
+              value: "/data/probod/config.yml"
             # Observability - Metrics
             - name: PROBOD_METRICS_ADDR
               value: "0.0.0.0:{{ .Values.probo.metrics.port }}"
@@ -75,30 +75,20 @@ spec:
             # Application Configuration
             - name: PROBOD_BASE_URL
               value: {{ printf "https://%s" .Values.probo.baseUrl | quote }}
-            {{- $encryption := .Values.probo.encryption | default dict }}
-            {{- $appSecret := include "probo.fullname" . }}
             {{- if .Values.probo.encryptionKey }}
             - name: PROBOD_ENCRYPTION_KEY
               valueFrom:
                 secretKeyRef:
-                  name: {{ $appSecret }}
+                  name: {{ include "probo.fullname" . }}
                   key: encryption-key
             {{- else }}
             - name: PROBOD_ENCRYPTION_KEYS
               valueFrom:
                 secretKeyRef:
-                  name: {{ $encryption.existingSecret | default $appSecret | quote }}
+                  name: {{ include "probo.fullname" . }}
                   key: encryption-keys
             - name: PROBOD_ENCRYPTION_WRITE_KEY
-              value: {{ $encryption.writeKey | quote }}
-            {{- with $encryption.legacyKey }}
-            - name: PROBOD_ENCRYPTION_LEGACY_KEY
-              value: {{ . | quote }}
-            {{- end }}
-            {{- with $encryption.legacyKmsKey }}
-            - name: PROBOD_ENCRYPTION_LEGACY_KMS_KEY
-              value: {{ . | quote }}
-            {{- end }}
+              value: {{ .Values.probo.encryption.writeKey | quote }}
             {{- end }}
             - name: PROBOD_CHROME_DP_ADDR
               value: {{ include "probo.chrome.addr" . | quote }}
@@ -754,16 +744,10 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
-            - name: probod-config
-              mountPath: /run/probod
           {{- with .Values.volumeMounts }}
             {{- toYaml . | nindent 12 }}
           {{- end }}
       volumes:
-        # A replica must never read another rollout's writer.
-        - name: probod-config
-          emptyDir:
-            medium: Memory
         - name: data
         {{- if .Values.persistence.enabled }}
           persistentVolumeClaim:

@@ -63,29 +63,23 @@ func TestNewKeyring_InvalidConfiguration(t *testing.T) {
 
 	keys := map[string]cipher.Backend{"one": local}
 	for _, tc := range []struct {
-		name      string
-		keys      map[string]cipher.Backend
-		write     string
-		legacy    string
-		legacyKMS string
+		name  string
+		keys  map[string]cipher.Backend
+		write string
 	}{
-		{"no keys", nil, "one", "", ""},
-		{"missing writer", keys, "", "", ""},
-		{"unknown writer", keys, "two", "", ""},
-		{"unknown legacy", keys, "one", "two", ""},
-		{"unknown legacy kms", keys, "one", "", "two"},
-		{"invalid reader id", map[string]cipher.Backend{"one": local, "a:b": local}, "one", "", ""},
-		{"nil backend", map[string]cipher.Backend{"one": local, "two": nil}, "one", "", ""},
-		{"nil pointer", map[string]cipher.Backend{"one": (*cipher.KMS)(nil)}, "one", "", ""},
-		{"local as legacy kms", keys, "one", "", "one"},
-		{"kms as legacy local", map[string]cipher.Backend{"one": &cipher.KMS{}}, "one", "one", ""},
+		{"no keys", nil, "one"},
+		{"missing writer", keys, ""},
+		{"unknown writer", keys, "two"},
+		{"invalid reader id", map[string]cipher.Backend{"one": local, "a:b": local}, "one"},
+		{"nil backend", map[string]cipher.Backend{"one": local, "two": nil}, "one"},
+		{"nil pointer", map[string]cipher.Backend{"one": (*cipher.KMS)(nil)}, "one"},
 	} {
 		t.Run(
 			tc.name,
 			func(t *testing.T) {
 				t.Parallel()
 
-				ring, err := cipher.NewKeyring(tc.keys, tc.write, tc.legacy, tc.legacyKMS)
+				ring, err := cipher.NewKeyring(tc.keys, tc.write)
 				require.Error(t, err)
 				assert.Nil(t, ring)
 			},
@@ -98,9 +92,9 @@ func TestKeyring_LocalRotation(t *testing.T) {
 
 	ctx := t.Context()
 	keys := map[string]cipher.Backend{"key": cipher.EncryptionKey{1}, "key-2": cipher.EncryptionKey{2}}
-	before, err := cipher.NewKeyring(keys, "key", "", "")
+	before, err := cipher.NewKeyring(keys, "key")
 	require.NoError(t, err)
-	after, err := cipher.NewKeyring(keys, "key-2", "", "")
+	after, err := cipher.NewKeyring(keys, "key-2")
 	require.NoError(t, err)
 	clear(keys)
 	assert.Equal(t, "key-2", after.WriteKey())
@@ -134,7 +128,7 @@ func TestKeyring_FixedWidthHeader(t *testing.T) {
 				t.Parallel()
 
 				local := cipher.EncryptionKey{1}
-				ring, err := cipher.NewKeyring(map[string]cipher.Backend{id: local}, id, "", "")
+				ring, err := cipher.NewKeyring(map[string]cipher.Backend{id: local}, id)
 				require.NoError(t, err)
 				assert.Equal(t, id, ring.WriteKey())
 
@@ -163,7 +157,7 @@ func TestKeyring_AuthenticateLocalHeaderAndField(t *testing.T) {
 	ctx := t.Context()
 	local := cipher.EncryptionKey{1}
 	keys := map[string]cipher.Backend{"one": local, "two": &local}
-	ring, err := cipher.NewKeyring(keys, "one", "one", "")
+	ring, err := cipher.NewKeyring(keys, "one")
 	require.NoError(t, err)
 
 	_, err = ring.Encrypt(ctx, "", []byte("secret"))
@@ -207,7 +201,7 @@ func TestKeyring_RejectInvalidTagsWithoutFallback(t *testing.T) {
 	t.Parallel()
 
 	backend := &recordingBackend{}
-	ring, err := cipher.NewKeyring(map[string]cipher.Backend{"one": backend}, "one", "one", "one")
+	ring, err := cipher.NewKeyring(map[string]cipher.Backend{"one": backend}, "one")
 	require.NoError(t, err)
 
 	header := make([]byte, 78)
@@ -240,40 +234,15 @@ func TestKeyring_RejectInvalidTagsWithoutFallback(t *testing.T) {
 	assert.Equal(t, []string{hex.EncodeToString(header) + ":field"}, backend.purposes)
 }
 
-func TestKeyring_LegacyRouting(t *testing.T) {
+func TestKeyring_UntaggedDataNeverUsesRemoteKey(t *testing.T) {
 	t.Parallel()
 
-	ctx := t.Context()
-	local, remote := &recordingBackend{}, &recordingBackend{}
-	keys := map[string]cipher.Backend{"local": local, "remote": remote, "current": cipher.EncryptionKey{1}}
-	ring, err := cipher.NewKeyring(keys, "current", "local", "remote")
+	remote := &recordingBackend{}
+	ring, err := cipher.NewKeyring(map[string]cipher.Backend{"v1": remote}, "v1")
 	require.NoError(t, err)
-
-	raw := []byte("raw local")
-	kms := []byte("ProboKMS\x01legacy")
-	got, err := ring.Decrypt(ctx, "first", raw)
-	require.NoError(t, err)
-	assert.Equal(t, raw, got)
-	got, err = ring.Decrypt(ctx, "second", kms)
-	require.NoError(t, err)
-	assert.Equal(t, kms, got)
-
-	sealed, err := ring.Encrypt(ctx, "field", []byte("secret"))
-	require.NoError(t, err)
-	_, err = ring.Decrypt(ctx, "other", sealed)
+	_, err = ring.Decrypt(t.Context(), "field", []byte("untagged"))
 	require.Error(t, err)
-
-	localOnly, err := cipher.NewKeyring(keys, "current", "local", "")
-	require.NoError(t, err)
-	_, err = localOnly.Decrypt(ctx, "second", kms)
-	require.Error(t, err)
-	remoteOnly, err := cipher.NewKeyring(keys, "current", "", "remote")
-	require.NoError(t, err)
-	_, err = remoteOnly.Decrypt(ctx, "first", raw)
-	require.Error(t, err)
-
-	assert.Equal(t, []string{"first"}, local.purposes)
-	assert.Equal(t, []string{"second"}, remote.purposes)
+	assert.Empty(t, remote.purposes)
 }
 
 func TestKeyring_LegacyLocalCompatibility(t *testing.T) {
@@ -288,14 +257,15 @@ func TestKeyring_LegacyLocalCompatibility(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, plain, got)
 
-	keys := map[string]cipher.Backend{"current": local, "wrong": cipher.EncryptionKey{2}}
-	ring, err := cipher.NewKeyring(keys, "current", "wrong", "")
+	keys := map[string]cipher.Backend{"current": local, "v1": cipher.EncryptionKey{2}}
+	ring, err := cipher.NewKeyring(keys, "current")
 	require.NoError(t, err)
 	got, err = ring.Decrypt(ctx, "field", sealed)
 	require.Error(t, err)
 	assert.Nil(t, got)
 
-	ring, err = cipher.NewKeyring(keys, "current", "current", "")
+	keys["v1"] = local
+	ring, err = cipher.NewKeyring(keys, "current")
 	require.NoError(t, err)
 	assert.False(t, ring.IsCurrent(sealed))
 	got, err = ring.Decrypt(ctx, "field", sealed)
@@ -311,7 +281,7 @@ func TestKeyring_ReleasedAESFormat(t *testing.T) {
 	require.NoError(t, err)
 
 	key := cipher.EncryptionKey{}
-	ring, err := cipher.NewKeyring(map[string]cipher.Backend{"v1": key}, "v1", "v1", "")
+	ring, err := cipher.NewKeyring(map[string]cipher.Backend{"v1": key}, "v1")
 	require.NoError(t, err)
 	assert.False(t, ring.IsCurrent(data))
 	got, err := ring.Decrypt(t.Context(), "field", data)

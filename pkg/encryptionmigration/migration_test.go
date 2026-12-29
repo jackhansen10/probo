@@ -421,7 +421,7 @@ func TestWorker_RotateAndRetireKeys(t *testing.T) {
 	// Both remote and local keys can rotate independently. Only the current
 	// key must be necessary after each successful pass, including reversal.
 	for _, writer := range []string{"v2", "v3", "v4", "v1"} {
-		ring, err := cipher.NewKeyring(keys, writer, "v1", "")
+		ring, err := cipher.NewKeyring(keys, writer)
 		require.NoError(t, err)
 		startMigration(t, db, writer)
 		stats, err := runPass(t, db, ring)
@@ -429,7 +429,7 @@ func TestWorker_RotateAndRetireKeys(t *testing.T) {
 		exec(t, db, `DELETE FROM encryption_migration WHERE target = $1`, writer)
 		assert.Equal(t, Stats{Scanned: 1, Migrated: 1}, stats)
 
-		only, err := cipher.NewKeyring(map[string]cipher.Backend{writer: keys[writer]}, writer, "", "")
+		only, err := cipher.NewKeyring(map[string]cipher.Backend{writer: keys[writer]}, writer)
 		require.NoError(t, err)
 
 		var sealed []byte

@@ -304,34 +304,11 @@ helm install my-probo ././charts/probo \
   --set s3.secretAccessKey="<spaces-secret>"
 ```
 
-### Using External Secrets Operator
-
-For named encryption keys, set `probo.encryption.existingSecret: probo-encryption`
-and `probo.encryption.writeKey` in Helm. Leave `probo.encryption.keys`
-and `probo.encryptionKey` unset. This example sources the JSON key map
-from AWS Secrets Manager.
-
-```yaml
-apiVersion: external-secrets.io/v1beta1
-kind: ExternalSecret
-metadata:
-  name: probo-secrets
-spec:
-  secretStoreRef:
-    name: aws-secrets-manager
-    kind: SecretStore
-  target:
-    name: probo-encryption
-  data:
-    - secretKey: encryption-keys
-      remoteRef:
-        key: probo/encryption-keys
-```
-
 ### Native AWS resolution (probod-bootstrap)
 
-Alternatively, `probod-bootstrap` can fetch secrets directly from AWS without
-External Secrets Operator. Point env vars at individual secrets or parameters
+When running `probod-bootstrap` directly, you can fetch secrets from AWS.
+The chart validates local encryption keys as base64, so these references
+are not Helm encryption values. Point env vars at individual secrets or parameters
 using `awssm://` or `aws://` (Secrets Manager) or `awsps://` (Parameter Store). Plain env
 values are also supported for non-sensitive config.
 
@@ -392,18 +369,15 @@ env:
 
 ### Encryption backends
 
-Choose the legacy local `probo.encryptionKey` or named `probo.encryption`,
-never both. The chart uses Secret references for `PROBOD_ENCRYPTION_KEY`,
-`PROBOD_ENCRYPTION_KEYS` (a JSON map of `{backend, key}` descriptors).
-The named configuration sets
-`PROBOD_ENCRYPTION_WRITE_KEY` and, when specified,
-`PROBOD_ENCRYPTION_LEGACY_KEY` and
-`PROBOD_ENCRYPTION_LEGACY_KMS_KEY` directly. Partial settings trigger
-bootstrap validation even when a config file already exists.
+Choose the single local `probo.encryptionKey` or named `probo.encryption`,
+never both. The chart stores the single key or the JSON map of named keys
+in the application Secret. Protect Helm values and release history because
+they also contain any local keys. For named keys, set `probo.encryption.keys`
+and `probo.encryption.writeKey`.
 
 Upgrade with the legacy encryption key first.
-Prepare every reader with both keys, then switch
-`writeKey` everywhere, keeping the `encryption_migration` table empty.
+Prepare every reader with both keys, naming the original local key `v1`.
+Then switch `writeKey` everywhere, keeping `encryption_migration` empty.
 Drain old writers before [starting backfill in PostgreSQL](../../pkg/encryptionmigration/README.md#control-backfill-in-postgresql).
 No Helm upgrade is needed to start or stop the worker's scans. Follow the
 [retirement checks](../../pkg/encryptionmigration/README.md#before-retiring-a-reader)
@@ -493,10 +467,7 @@ and [migration and IAM guide](../../pkg/encryptionmigration/README.md).
 | probo.baseUrl                                           | string  | `"probo.example.com"`                              | Public hostname where Probo will be accessible                                                      |
 | probo.encryptionKey                                     | string  | `""`                                               | Legacy base64-encoded 32-byte local key; mutually exclusive with named keys                          |
 | probo.encryption.keys                                   | object  | `{}`                                               | Named descriptors: `local` with a base64-encoded 32-byte key or `aws-kms` with a full key ARN        |
-| probo.encryption.existingSecret                         | string  | `""`                                               | Secret containing `encryption-keys` instead of inline keys    |
 | probo.encryption.writeKey                               | string  | `""`                                               | Required key name for new writes when using named keys                                              |
-| probo.encryption.legacyKey                              | string  | `""`                                               | Reader for unlabelled local data; defaults to `v1` if `v1` is local                                 |
-| probo.encryption.legacyKmsKey                           | string  | `""`                                               | Reader for KMS data without a keyring header                                                       |
 | probo.oauth2.signingKey                                 | string  | `""`                                               | **REQUIRED** PEM private key for OAuth2 signing (set with --set-file)                                |
 | probo.identityFederation.enabled                                | bool    | `false`                                            | Serve the outbound OIDC issuer used to federate into customer cloud accounts                        |
 | probo.identityFederation.issuerBaseUrl                          | string  | `""`                                               | Advertised issuer base; empty serves it at {baseUrl}/federation. Immutable once customers register it |

@@ -191,64 +191,37 @@ Validate encryption settings before rendering the application Secret.
 {{- if or (hasKey $p "encryptionBackend") (hasKey $p "kmsKeyArn") -}}
   {{- fail "probo.encryptionBackend and probo.kmsKeyArn were removed; use probo.encryption" -}}
 {{- end -}}
-{{- if or (not (kindIs "map" $e)) (omit $e "keys" "existingSecret" "writeKey" "legacyKey" "legacyKmsKey") -}}
+{{- if or (not (kindIs "map" $e)) (omit $e "keys" "writeKey") -}}
   {{- fail "probo.encryption must be a map of supported encryption settings" -}}
 {{- end -}}
-{{- $keyID := "^[A-Za-z0-9_.-]{1,64}$" -}}
-{{- range $field, $value := omit $e "keys" -}}
-  {{- if not (kindIs "string" $value) -}}
-    {{- fail (printf "probo.encryption.%s must be a string" $field) -}}
-  {{- end -}}
-  {{- if and $value (ne $field "existingSecret") (not (regexMatch $keyID $value)) -}}
-    {{- fail (printf "probo.encryption.%s must be a valid key name" $field) -}}
-  {{- end -}}
+{{- if and (hasKey $e "writeKey") (not (kindIs "string" $e.writeKey)) -}}
+  {{- fail "probo.encryption.writeKey must be a string" -}}
 {{- end -}}
-{{- if or $e.keys $e.existingSecret $e.writeKey $e.legacyKey $e.legacyKmsKey -}}
+{{- if or $e.keys $e.writeKey -}}
   {{- if $p.encryptionKey -}}
     {{- fail "probo.encryptionKey must be empty when using probo.encryption" -}}
   {{- end -}}
   {{- if not $e.writeKey -}}
     {{- fail "probo.encryption.writeKey is required with named keys" -}}
   {{- end -}}
-  {{- if $e.existingSecret -}}
-    {{- if $e.keys -}}
-      {{- fail "probo.encryption.keys and probo.encryption.existingSecret are mutually exclusive" -}}
+  {{- if or (not (kindIs "map" $e.keys)) (not (hasKey $e.keys $e.writeKey)) -}}
+    {{- fail "probo.encryption.writeKey must name an entry in probo.encryption.keys" -}}
+  {{- end -}}
+  {{- range $name, $key := $e.keys -}}
+    {{- if not (regexMatch "^[A-Za-z0-9_.-]{1,64}$" $name) -}}
+      {{- fail "probo.encryption.keys names must contain 1-64 letters, digits, underscores, dots or hyphens" -}}
     {{- end -}}
-    {{- if eq $e.existingSecret (include "probo.fullname" .) -}}
-      {{- fail "probo.encryption.existingSecret must be separate from the chart-managed Secret" -}}
+    {{- if or (not (kindIs "map" $key)) (omit $key "backend" "key") (not (kindIs "string" $key.key)) (not (kindIs "string" $key.backend)) -}}
+      {{- fail "probo.encryption.keys entries require only backend and key strings" -}}
     {{- end -}}
-  {{- else -}}
-    {{- if or (not (kindIs "map" $e.keys)) (not (hasKey $e.keys $e.writeKey)) -}}
-      {{- fail "probo.encryption.writeKey must name an entry in probo.encryption.keys" -}}
-    {{- end -}}
-    {{- range $name, $key := $e.keys -}}
-      {{- if not (regexMatch $keyID $name) -}}
-        {{- fail "probo.encryption.keys names must contain 1-64 letters, digits, underscores, dots or hyphens" -}}
+    {{- if eq $key.backend "local" -}}
+      {{- $_ := include "probo.requireBase64Key32" (dict "name" "probo.encryption.keys local key" "value" $key.key) -}}
+    {{- else if eq $key.backend "aws-kms" -}}
+      {{- if not $key.key -}}
+        {{- fail "probo.encryption.keys aws-kms key is required" -}}
       {{- end -}}
-      {{- if or (not (kindIs "map" $key)) (omit $key "backend" "key") (not (kindIs "string" $key.key)) (not (kindIs "string" $key.backend)) -}}
-        {{- fail "probo.encryption.keys entries require only backend and key strings" -}}
-      {{- end -}}
-      {{- if eq $key.backend "local" -}}
-        {{- $_ := include "probo.requireBase64Key32" (dict "name" "probo.encryption.keys local key" "value" $key.key) -}}
-      {{- else if eq $key.backend "aws-kms" -}}
-        {{- if not $key.key -}}
-          {{- fail "probo.encryption.keys aws-kms key is required" -}}
-        {{- end -}}
-      {{- else -}}
-        {{- fail "probo.encryption.keys backend must be local or aws-kms" -}}
-      {{- end -}}
-    {{- end -}}
-    {{- with $e.legacyKey -}}
-      {{- $local := get $e.keys . -}}
-      {{- if or (not $local) (ne $local.backend "local") -}}
-        {{- fail "probo.encryption.legacyKey must name a local key" -}}
-      {{- end -}}
-    {{- end -}}
-    {{- with $e.legacyKmsKey -}}
-      {{- $kms := get $e.keys . -}}
-      {{- if or (not $kms) (ne $kms.backend "aws-kms") -}}
-        {{- fail "probo.encryption.legacyKmsKey must name an aws-kms key" -}}
-      {{- end -}}
+    {{- else -}}
+      {{- fail "probo.encryption.keys backend must be local or aws-kms" -}}
     {{- end -}}
   {{- end -}}
 {{- else -}}

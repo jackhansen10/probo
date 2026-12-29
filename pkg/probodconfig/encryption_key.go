@@ -39,10 +39,8 @@ import (
 
 type (
 	EncryptionConfig struct {
-		Keys         map[string]KeyConfig `json:"keys"`
-		WriteKey     string               `json:"write-key"`
-		LegacyKey    string               `json:"legacy-key,omitempty"`
-		LegacyKMSKey string               `json:"legacy-kms-key,omitempty"`
+		Keys     map[string]KeyConfig `json:"keys"`
+		WriteKey string               `json:"write-key"`
 	}
 
 	KeyConfig struct {
@@ -59,14 +57,6 @@ func (e *EncryptionConfig) UnmarshalJSON(data []byte) error {
 	}
 
 	return nil
-}
-
-func (e *EncryptionConfig) legacyKey() string {
-	if e.LegacyKey == "" && e.Keys["v1"].Backend == "local" {
-		return "v1"
-	}
-
-	return e.LegacyKey
 }
 
 // ValidateEncryption checks both mounted and generated configurations offline.
@@ -107,15 +97,6 @@ func (c *Config) parseKeyring() (map[string]cipher.Backend, error) {
 
 	if _, ok := e.Keys[e.WriteKey]; !ok {
 		return nil, errors.New("PROBOD_ENCRYPTION_WRITE_KEY must name a configured key")
-	}
-
-	legacy := e.legacyKey()
-	if legacy != "" && e.Keys[legacy].Backend != "local" {
-		return nil, errors.New("PROBOD_ENCRYPTION_LEGACY_KEY must name a local key")
-	}
-
-	if e.LegacyKMSKey != "" && e.Keys[e.LegacyKMSKey].Backend != "aws-kms" {
-		return nil, errors.New("PROBOD_ENCRYPTION_LEGACY_KMS_KEY must name an aws-kms key")
 	}
 
 	keys := make(map[string]cipher.Backend, len(e.Keys))
@@ -169,7 +150,7 @@ func (c *Config) LoadEncryption(ctx context.Context) (cipher.Backend, error) {
 		keys[id] = remote
 	}
 
-	keyring, err := cipher.NewKeyring(keys, e.WriteKey, e.legacyKey(), e.LegacyKMSKey)
+	keyring, err := cipher.NewKeyring(keys, e.WriteKey)
 	if err != nil {
 		return nil, fmt.Errorf("cannot configure encryption keyring: %w", err)
 	}

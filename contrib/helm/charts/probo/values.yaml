@@ -195,16 +195,11 @@ probo:
   encryptionKey: ""
   encryption:
     # Map of key names to descriptors, stored as JSON in the application Secret.
+    # Only the local key named v1 can read original untagged AES data.
     keys: {}
     #   v1: {backend: local, key: "<existing base64-encoded 32-byte key>"}
     #   v2: {backend: aws-kms, key: "<full KMS key ARN, not an alias>"}
-    # Alternatively, name a Secret containing encryption-keys.
-    existingSecret: ""
     writeKey: ""
-    # Unlabelled local data defaults to v1 if v1 is local.
-    legacyKey: ""
-    # Only for KMS data without a keyring header.
-    legacyKmsKey: ""
 
   service:
     port: 8080

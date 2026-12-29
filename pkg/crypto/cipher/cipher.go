@@ -57,7 +57,7 @@ func (k EncryptionKey) Decrypt(ctx context.Context, purpose string, data []byte)
 	// Upgraded replicas still configured with PROBOD_ENCRYPTION_KEY write
 	// the old format, but must read named v1 writes during reader rollout.
 	if bytes.HasPrefix(data, []byte(keyringMagic)) {
-		reader := Keyring{keys: map[keyringHeader]Backend{newKeyringHeader("v1", k): k}}
+		reader := Keyring{keys: map[keyringHeader]Backend{originalLocalHeader: k}}
 		return reader.Decrypt(ctx, purpose, data)
 	}
 

@@ -13,7 +13,7 @@ new key. Deleting the request stops the scan; it does not undo writes.
 
 ## Before deployment
 
-Back up PostgreSQL and retain all required keys and legacy mappings separately.
+Back up PostgreSQL and retain all required keys and their IDs separately.
 Rehearse the rollout on an isolated restore. Check for a restored migration
 request **before starting any replicas**: a matching writer would resume it.
 
@@ -48,7 +48,8 @@ Do not replace the original key or combine it with named settings.
 
 For **reader preparation**, replace the single-key setting with this
 fragment of the mounted config. Substitute the original AES key and your
-full KMS key ARN. The original key remains the writer at this stage.
+full KMS key ARN. Only a `local` entry named `v1` can read untagged AES
+values. Keep it as the writer at this stage.
 
 ```yaml
 probod:
@@ -63,8 +64,6 @@ probod:
 | --- | --- | --- |
 | `PROBOD_ENCRYPTION_KEYS` | `encryption.keys` | Secret JSON map of IDs to `{backend,key}` objects in the environment; a map in YAML. |
 | `PROBOD_ENCRYPTION_WRITE_KEY` | `encryption.write-key` | Required ID for new writes. |
-| `PROBOD_ENCRYPTION_LEGACY_KEY` | `encryption.legacy-key` | Reader for original untagged AES data; defaults to `v1` when that is a local key. |
-| `PROBOD_ENCRYPTION_LEGACY_KMS_KEY` | `encryption.legacy-kms-key` | Reader ID for `ProboKMS` values without a keyring header. Leave unset for an upgrade from local AES. |
 
 For [bootstrap](../../cmd/probod-bootstrap/README.md), supply the entire map
 as JSON or an `aws://`, `awssm://` or `awsps://` reference. Protect both the
@@ -157,7 +156,7 @@ in anticipation of a future deployment.
    keys other instances or offline jobs still write.
 4. **Start backfill** with the [SQL below](#control-backfill-in-postgresql).
    Leave both readers configured everywhere.
-5. **Check the rollout** before removing `v1` or any legacy reader mapping.
+5. **Check the rollout** before removing `v1`.
    Follow [Before retiring a reader](#before-retiring-a-reader) below.
 
 ## Control backfill in PostgreSQL
@@ -297,9 +296,9 @@ access token on `v2` while its refresh token is still on `v1`.
    key, for example using an isolated restore of a fresh backup with no
    migration request. Startup and spot checks alone do not establish this.
    **If you cannot confirm it, keep the old reader configured.**
-5. Only then remove the old reader and its legacy mappings from the runtime
-   configuration and deployment secrets. Retain the old key separately for
-   rollback and backup recovery.
+5. Only then remove the old reader from the runtime configuration and
+   deployment secrets. Retain the old key separately for rollback and
+   backup recovery.
 
 ## Rollback and rotation
 

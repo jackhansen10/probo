@@ -6,8 +6,6 @@ services:
       PROBOD_ENCRYPTION_KEY:
       PROBOD_ENCRYPTION_KEYS:
       PROBOD_ENCRYPTION_WRITE_KEY:
-      PROBOD_ENCRYPTION_LEGACY_KEY:
-      PROBOD_ENCRYPTION_LEGACY_KMS_KEY:
       # Pass obsolete settings through so a stale .env fails at startup.
       PROBOD_ENCRYPTION_BACKEND:
       PROBOD_KMS_KEY_ARN:

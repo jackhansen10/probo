@@ -111,11 +111,7 @@ probo:
   #   keys:
   #     v1: {backend: local, key: "<original base64-encoded 32-byte key>"}
   #     v2: {backend: aws-kms, key: "arn:aws:kms:eu-west-1:123456789012:key/12345678-1234-1234-1234-123456789012"}
-  #   # Or omit keys and use a pre-created Secret:
-  #   # existingSecret: probo-encryption
   #   writeKey: v1
-  #   legacyKey: v1
-  #   legacyKmsKey: "" # Only for KMS data without a keyring header.
 
   service:
     port: 8080

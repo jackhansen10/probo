@@ -84,12 +84,10 @@ func TestLoadEncryption_NamedLocalKeys(t *testing.T) {
 	require.Error(t, err)
 
 	cfg.Encryption.Keys["original"] = probodconfig.KeyConfig{Backend: "local", Key: testKey}
-	cfg.Encryption.LegacyKey = "original"
 	backend, err = cfg.LoadEncryption(t.Context())
 	require.NoError(t, err)
-	got, err = backend.Decrypt(t.Context(), "field", original)
-	require.NoError(t, err)
-	assert.Equal(t, plaintext, got)
+	_, err = backend.Decrypt(t.Context(), "field", original)
+	require.Error(t, err)
 }
 
 func TestEncryptionConfig_UnknownFields(t *testing.T) {
@@ -123,10 +121,6 @@ func TestValidateEncryption_InvalidConfig(t *testing.T) {
 		{"invalid key id", func(c *probodconfig.Config) { c.Encryption.Keys["a/b"] = c.Encryption.Keys["v1"] }},
 		{"missing writer", func(c *probodconfig.Config) { c.Encryption.WriteKey = "" }},
 		{"unknown writer", func(c *probodconfig.Config) { c.Encryption.WriteKey = "v3" }},
-		{"unknown local reader", func(c *probodconfig.Config) { c.Encryption.LegacyKey = "v3" }},
-		{"unknown kms reader", func(c *probodconfig.Config) { c.Encryption.LegacyKMSKey = "v3" }},
-		{"wrong local reader", func(c *probodconfig.Config) { c.Encryption.LegacyKey = "v2" }},
-		{"wrong kms reader", func(c *probodconfig.Config) { c.Encryption.LegacyKMSKey = "v1" }},
 		{"missing backend", func(c *probodconfig.Config) {
 			c.Encryption.Keys["v3"] = probodconfig.KeyConfig{Key: testKey}
 		}},
@@ -196,11 +190,10 @@ func TestLoadEncryption_StartupProbe(t *testing.T) {
 		cfg := probodconfig.Config{
 			Encryption: &probodconfig.EncryptionConfig{
 				Keys: map[string]probodconfig.KeyConfig{
-					"v1": {Backend: "aws-kms", Key: reader},
-					"v2": {Backend: "aws-kms", Key: testOtherARN},
+					"previous": {Backend: "aws-kms", Key: reader},
+					"v2":       {Backend: "aws-kms", Key: testOtherARN},
 				},
-				WriteKey:     "v2",
-				LegacyKMSKey: "v1",
+				WriteKey: "v2",
 			},
 		}
 		require.NoError(t, cfg.ValidateEncryption())
